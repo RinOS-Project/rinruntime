@@ -209,6 +209,9 @@ typedef enum {
  * path until a page/block translation is available. */
 #define RINFS_PAGE_CACHE_PAGE_SIZE 4096u
 #define RINFS_PAGE_CACHE_CAPACITY 32u
+#define RINFS_PAGE_CACHE_SHADOW_CAPACITY 64u
+/* Recently evicted means an identity left the cache in the last 32 evictions. */
+#define RINFS_PAGE_CACHE_RECENT_EVICTION_WINDOW RINFS_PAGE_CACHE_CAPACITY
 
 /* Per-inode extended attributes live in one separately allocated block.  The
  * format intentionally stays bounded by the volume block size: it is enough
@@ -641,12 +644,27 @@ typedef struct {
     uint8_t migrating;
 } RinFS_PageCacheEntry;
 
+/* A bounded shadow preserves the identity of a page after clean eviction.
+ * Entries are published by the page-cache lock and are cleared when that
+ * identity refaults or the shadow slot is reused. */
+typedef struct {
+    uint64_t mount_epoch;
+    uint64_t inode_num;
+    uint64_t content_version;
+    uint64_t page_index;
+    uint64_t eviction_clock;
+    uint32_t inode_generation;
+    uint32_t valid;
+} RinFS_PageCacheShadow;
+
 typedef struct {
     volatile uint32_t lock;
     uint64_t clock;
     uint64_t hits;
     uint64_t misses;
     uint64_t evictions;
+    /* Monotonic clock advanced only when a page leaves the cache. */
+    uint64_t eviction_clock;
     uint64_t dirty_pages;
     uint64_t dirty_bytes;
     uint64_t writeback_errors;
@@ -671,6 +689,7 @@ typedef struct {
     uint32_t owner_mapping_references[RINFS_SHARED_OWNER_CAPACITY]
                                      [RINFS_PAGE_CACHE_CAPACITY];
     RinFS_PageCacheEntry entries[RINFS_PAGE_CACHE_CAPACITY];
+    RinFS_PageCacheShadow shadows[RINFS_PAGE_CACHE_SHADOW_CAPACITY];
 } RinFS_PageCache;
 
 /* Active pages have an outstanding reference; inactive pages have none.
@@ -1293,6 +1312,24 @@ int rinfs_mmap_source_page_is_resident(
     RinFS_MmapSource* source, uint64_t expected_inode,
     uint64_t reference_generation, uint64_t reference_cookie,
     uint64_t page_index, int* resident_out);
+#define RINFS_CACHESTAT_VERSION_V1 UINT32_C(1)
+typedef struct RinFS_CachestatV1 {
+    uint32_t struct_size;
+    uint32_t version;
+    uint32_t page_size;
+    uint32_t reserved;
+    uint64_t cached_pages;
+    uint64_t dirty_pages;
+    uint64_t writeback_pages;
+    uint64_t evicted_pages;
+    uint64_t recently_evicted_pages;
+} RinFS_CachestatV1;
+/* Count a file-page range without populating or pinning cache pages. A zero
+ * length covers from offset through the current EOF. */
+int rinfs_mmap_source_cachestat_range(
+    RinFS_MmapSource* source, uint64_t expected_inode,
+    uint64_t reference_generation, uint64_t reference_cookie,
+    uint64_t offset, uint64_t length, RinFS_CachestatV1* stats_out);
 int rinfs_mmap_source_get_page_view(RinFS_MmapSource* source,
                                     uint64_t expected_inode,
                                     uint64_t reference_generation,

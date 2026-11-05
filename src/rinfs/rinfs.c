@@ -3631,6 +3631,21 @@ static int rinfs_page_cache_recover_locked(RinFS_PageCache* cache) {
         }
     }
 
+    /* Shadows are advisory. Reject malformed or interrupted records while
+     * recovering the shared cache lock; they never justify false counters. */
+    for (uint32_t index = 0u;
+         index < RINFS_PAGE_CACHE_SHADOW_CAPACITY; ++index) {
+        RinFS_PageCacheShadow* shadow = &cache->shadows[index];
+        uint32_t valid = __atomic_load_n(&shadow->valid, __ATOMIC_ACQUIRE);
+        if (valid == 0u) continue;
+        if (valid != 1u || shadow->mount_epoch != mount->mount_epoch ||
+            shadow->mount_epoch == 0u || shadow->inode_num == 0u ||
+            shadow->inode_generation == 0u ||
+            shadow->content_version == 0u ||
+            shadow->eviction_clock > cache->eviction_clock)
+            __atomic_store_n(&shadow->valid, 0u, __ATOMIC_RELEASE);
+    }
+
     for (uint32_t index = 0u; index < RINFS_PAGE_CACHE_CAPACITY; ++index) {
         RinFS_PageCacheEntry* entry = &cache->entries[index];
         uint32_t* mapped_references =
@@ -6045,6 +6060,80 @@ static int rinfs_page_cache_key_matches(
            entry->page_index == page_index;
 }
 
+/* Caller holds cache->lock. Publish valid last so lock-owner recovery can
+ * discard an interrupted shadow insertion without trusting partial identity. */
+static void rinfs_page_cache_shadow_record_eviction_locked(
+    RinFS_PageCache* cache, const RinFS_PageCacheEntry* victim) {
+    RinFS_PageCacheShadow* target = NULL;
+    RinFS_PageCacheShadow* oldest = NULL;
+    uint64_t oldest_clock = UINT64_MAX;
+    if (!cache || !victim || !victim->valid ||
+        victim->state == RINFS_PAGE_CACHE_FREE ||
+        victim->state == RINFS_PAGE_CACHE_FILLING ||
+        victim->mount_epoch == 0u || victim->inode_num == 0u ||
+        victim->inode_generation == 0u || victim->content_version == 0u)
+        return;
+    for (uint32_t index = 0u;
+         index < RINFS_PAGE_CACHE_SHADOW_CAPACITY; ++index) {
+        RinFS_PageCacheShadow* shadow = &cache->shadows[index];
+        uint32_t valid = __atomic_load_n(&shadow->valid, __ATOMIC_ACQUIRE);
+        if (valid != 1u) {
+            if (!target) target = shadow;
+            continue;
+        }
+        if (shadow->mount_epoch == victim->mount_epoch &&
+            shadow->inode_num == victim->inode_num &&
+            shadow->inode_generation == victim->inode_generation &&
+            shadow->content_version == victim->content_version &&
+            shadow->page_index == victim->page_index) {
+            target = shadow;
+            break;
+        }
+        if (shadow->eviction_clock < oldest_clock) {
+            oldest_clock = shadow->eviction_clock;
+            oldest = shadow;
+        }
+    }
+    if (!target) target = oldest;
+    if (!target) return;
+    if (cache->eviction_clock == UINT64_MAX) {
+        for (uint32_t index = 0u;
+             index < RINFS_PAGE_CACHE_SHADOW_CAPACITY; ++index)
+            __atomic_store_n(&cache->shadows[index].valid, 0u,
+                             __ATOMIC_RELEASE);
+        cache->eviction_clock = 0u;
+    }
+    ++cache->eviction_clock;
+    __atomic_store_n(&target->valid, 0u, __ATOMIC_RELEASE);
+    target->mount_epoch = victim->mount_epoch;
+    target->inode_num = victim->inode_num;
+    target->inode_generation = victim->inode_generation;
+    target->content_version = victim->content_version;
+    target->page_index = victim->page_index;
+    target->eviction_clock = cache->eviction_clock;
+    __atomic_store_n(&target->valid, 1u, __ATOMIC_RELEASE);
+}
+
+static void rinfs_page_cache_shadow_clear_key_locked(
+    RinFS_PageCache* cache, uint64_t mount_epoch, uint64_t inode_num,
+    uint32_t inode_generation, uint64_t content_version,
+    uint64_t page_index) {
+    if (!cache || mount_epoch == 0u || inode_num == 0u ||
+        inode_generation == 0u || content_version == 0u)
+        return;
+    for (uint32_t index = 0u;
+         index < RINFS_PAGE_CACHE_SHADOW_CAPACITY; ++index) {
+        RinFS_PageCacheShadow* shadow = &cache->shadows[index];
+        if (__atomic_load_n(&shadow->valid, __ATOMIC_ACQUIRE) == 1u &&
+            shadow->mount_epoch == mount_epoch &&
+            shadow->inode_num == inode_num &&
+            shadow->inode_generation == inode_generation &&
+            shadow->content_version == content_version &&
+            shadow->page_index == page_index)
+            __atomic_store_n(&shadow->valid, 0u, __ATOMIC_RELEASE);
+    }
+}
+
 static void rinfs_page_cache_release_storage_locked(
     RinFS_PageCacheEntry* entry) {
     if (!entry) return;
@@ -6405,8 +6494,12 @@ static int rinfs_page_cache_acquire(RinFS_Mount* mount, uint64_t inode_num,
         RinFS_PageCacheEntry* entry = &cache->entries[(uint32_t)victim];
         if (entry->valid) {
             ++cache->evictions;
+            rinfs_page_cache_shadow_record_eviction_locked(cache, entry);
             rinfs_page_cache_account_readahead_waste_locked(cache, entry);
         }
+        rinfs_page_cache_shadow_clear_key_locked(
+            cache, mount->mount_epoch, inode_num, inode->i_generation,
+            version, page_index);
         entry->mount_epoch = mount->mount_epoch;
         entry->inode_num = inode_num;
         entry->content_version = version;
@@ -6677,8 +6770,12 @@ static int rinfs_page_cache_reserve_fill(
         RinFS_PageCacheEntry* entry = &cache->entries[(uint32_t)victim];
         if (entry->valid) {
             ++cache->evictions;
+            rinfs_page_cache_shadow_record_eviction_locked(cache, entry);
             rinfs_page_cache_account_readahead_waste_locked(cache, entry);
         }
+        rinfs_page_cache_shadow_clear_key_locked(
+            cache, mount->mount_epoch, inode_num, inode->i_generation,
+            version, page_index);
         entry->mount_epoch = mount->mount_epoch;
         entry->inode_num = inode_num;
         entry->content_version = version;
@@ -7360,6 +7457,7 @@ static int rinfs_page_cache_apply_advice_unscoped(
             entry->noreuse = 1u;
             if (entry->state == RINFS_PAGE_CACHE_CLEAN &&
                 entry->references == 0u) {
+                rinfs_page_cache_shadow_record_eviction_locked(cache, entry);
                 rinfs_page_cache_discard_locked(cache, entry);
                 ++cache->evictions;
             }
@@ -7570,6 +7668,7 @@ static int rinfs_page_cache_reclaim_unscoped(
             }
             break;
         }
+        rinfs_page_cache_shadow_record_eviction_locked(cache, victim);
         rinfs_page_cache_discard_locked(cache, victim);
         ++cache->evictions;
         reclaimed++;
@@ -24481,6 +24580,182 @@ done:
     return rinfs_content_unlock_status(err, cleanup_error);
 }
 
+int rinfs_mmap_source_cachestat_range(
+    RinFS_MmapSource* source, uint64_t expected_inode,
+    uint64_t reference_generation, uint64_t reference_cookie,
+    uint64_t offset, uint64_t length, RinFS_CachestatV1* stats_out) {
+    RinFS_Mount* mount = NULL;
+    RinFS_PageCache* cache;
+    RinFS_Inode inode;
+    RinFS_CachestatV1 stats;
+    RinFS_ContentLeaseNode* lease = NULL;
+    uint64_t inode_num = 0u;
+    uint64_t lease_token = 0u;
+    uint64_t content_version = 0u;
+    uint64_t first_page = 0u;
+    uint64_t last_page = 0u;
+    uint32_t inode_generation = 0u;
+    uint32_t content_state = 0u;
+    int cleanup_error = RINFS_OK;
+    int err;
+
+    if (stats_out) rinfs_memset(stats_out, 0, sizeof(*stats_out));
+    if (!stats_out || expected_inode == 0u) return RINFS_ERR_INVAL;
+    rinfs_memset(&stats, 0, sizeof(stats));
+    err = rinfs_mmap_source_begin_operation(
+        source, reference_generation, reference_cookie);
+    if (err != RINFS_OK) return err;
+
+    mount = source->mount;
+    inode_num = source->inode_num;
+    inode_generation = source->inode_generation;
+    if (!mount || !mount->mounted || inode_num != expected_inode ||
+        inode_generation == 0u) {
+        err = RINFS_ERR_STALE;
+        goto done;
+    }
+    if (length != 0u && offset > UINT64_MAX - length) {
+        err = RINFS_ERR_OVERFLOW;
+        goto done;
+    }
+    if (!mount->page_cache || mount->mount_epoch == 0u ||
+        mount->sb.s_block_size != RINFS_PAGE_CACHE_PAGE_SIZE ||
+        (mount->device_flags & RINFS_DEVICE_FLAG_OFFLINE) != 0u) {
+        err = RINFS_ERR_NOT_SUPPORTED;
+        goto done;
+    }
+
+    /* Pin the current content identity so truncation and writes cannot mix
+     * cache pages from different versions into one result. Inode metadata
+     * may be read from storage on a cache miss; file data is never faulted. */
+    err = rinfs_content_lease_try_retain(
+        mount, inode_num, inode_generation, source->pin_token,
+        &lease, &lease_token);
+    if (err != RINFS_OK) goto done;
+    if (lease_token != source->pin_token) {
+        err = RINFS_ERR_STALE;
+        goto done;
+    }
+    err = rinfs_inode_read(mount, inode_num, &inode);
+    if (err != RINFS_OK) goto done;
+    if (inode.i_generation != inode_generation ||
+        (inode.i_mode >> 12u) != RINFS_FT_REG) {
+        err = RINFS_ERR_STALE;
+        goto done;
+    }
+    err = rinfs_inode_content_tracking(
+        mount, &inode, &content_version, &content_state);
+    if (err != RINFS_OK) goto done;
+    if (content_version == 0u) {
+        err = RINFS_ERR_NOT_SUPPORTED;
+        goto done;
+    }
+    if (content_state != 0u) {
+        err = RINFS_ERR_BUSY;
+        goto done;
+    }
+
+    stats.struct_size = (uint32_t)sizeof(stats);
+    stats.version = RINFS_CACHESTAT_VERSION_V1;
+    stats.page_size = RINFS_PAGE_CACHE_PAGE_SIZE;
+    if (offset >= inode.i_size) {
+        err = RINFS_OK;
+        goto done;
+    }
+    {
+        uint64_t end = length == 0u ? inode.i_size : offset + length;
+        if (end > inode.i_size) end = inode.i_size;
+        first_page = offset / RINFS_PAGE_CACHE_PAGE_SIZE;
+        last_page = (end - 1u) / RINFS_PAGE_CACHE_PAGE_SIZE;
+    }
+    if (first_page > last_page) {
+        err = RINFS_OK;
+        goto done;
+    }
+
+    cache = mount->page_cache;
+    err = rinfs_page_cache_lock(cache);
+    if (err != RINFS_OK) goto done;
+    for (uint32_t index = 0u; index < RINFS_PAGE_CACHE_CAPACITY; ++index) {
+        const RinFS_PageCacheEntry* entry = &cache->entries[index];
+        if (entry->valid == 0u ||
+            entry->mount_epoch != mount->mount_epoch ||
+            entry->inode_num != inode_num ||
+            entry->inode_generation != inode_generation ||
+            entry->content_version != content_version ||
+            entry->page_index < first_page || entry->page_index > last_page)
+            continue;
+        if (entry->state < RINFS_PAGE_CACHE_CLEAN ||
+            entry->state > RINFS_PAGE_CACHE_WRITEBACK) {
+            err = RINFS_ERR_CORRUPT;
+            break;
+        }
+        if (entry->data == NULL) continue;
+        if (stats.cached_pages == UINT64_MAX ||
+            (entry->state == RINFS_PAGE_CACHE_DIRTY &&
+             stats.dirty_pages == UINT64_MAX) ||
+            (entry->state == RINFS_PAGE_CACHE_WRITEBACK &&
+             stats.writeback_pages == UINT64_MAX)) {
+            err = RINFS_ERR_OVERFLOW;
+            break;
+        }
+        ++stats.cached_pages;
+        if (entry->state == RINFS_PAGE_CACHE_DIRTY)
+            ++stats.dirty_pages;
+        if (entry->state == RINFS_PAGE_CACHE_WRITEBACK)
+            ++stats.writeback_pages;
+    }
+    if (err == RINFS_OK) {
+        for (uint32_t index = 0u;
+             index < RINFS_PAGE_CACHE_SHADOW_CAPACITY; ++index) {
+            const RinFS_PageCacheShadow* shadow = &cache->shadows[index];
+            uint32_t valid = __atomic_load_n(&shadow->valid, __ATOMIC_ACQUIRE);
+            if (valid == 0u) continue;
+            if (valid != 1u) {
+                err = RINFS_ERR_CORRUPT;
+                break;
+            }
+            if (shadow->mount_epoch != mount->mount_epoch ||
+                shadow->inode_num != inode_num ||
+                shadow->inode_generation != inode_generation ||
+                shadow->content_version != content_version ||
+                shadow->page_index < first_page ||
+                shadow->page_index > last_page)
+                continue;
+            if (stats.evicted_pages == UINT64_MAX) {
+                err = RINFS_ERR_OVERFLOW;
+                break;
+            }
+            ++stats.evicted_pages;
+            if (cache->eviction_clock >= shadow->eviction_clock &&
+                cache->eviction_clock - shadow->eviction_clock <
+                    RINFS_PAGE_CACHE_RECENT_EVICTION_WINDOW) {
+                if (stats.recently_evicted_pages == UINT64_MAX) {
+                    err = RINFS_ERR_OVERFLOW;
+                    break;
+                }
+                ++stats.recently_evicted_pages;
+            }
+        }
+    }
+    {
+        int unlock_error = rinfs_page_cache_unlock(cache);
+        if (err == RINFS_OK && unlock_error != RINFS_OK)
+            err = unlock_error;
+    }
+
+done:
+    if (lease) {
+        cleanup_error = rinfs_content_lease_release(
+            mount, inode_num, inode_generation, lease_token, 0);
+    }
+    err = (int)rinfs_content_unlock_status(err, cleanup_error);
+    rinfs_mmap_source_end_operation(
+        source, reference_generation, reference_cookie);
+    if (err == RINFS_OK) *stats_out = stats;
+    return err;
+}
+
 static int rinfs_mmap_source_get_page_view_impl(RinFS_MmapSource* source,
                                     uint64_t expected_inode,
                                     uint64_t reference_generation,
@@ -25116,6 +25391,7 @@ static int rinfs_mmap_source_invalidate_range_impl(
                 entry->content_version != content_version ||
                 entry->page_index < first_page || entry->page_index >= page_end)
                 continue;
+            rinfs_page_cache_shadow_record_eviction_locked(cache, entry);
             rinfs_page_cache_discard_locked(cache, entry);
             ++cache->evictions;
         }
@@ -33644,6 +33920,7 @@ static int rinfs_restore_page_cache_quiesce(RinFS_Mount* mount,
     for (uint32_t index = 0u; index < RINFS_PAGE_CACHE_CAPACITY; ++index) {
         RinFS_PageCacheEntry* entry = &cache->entries[index];
         if (entry->valid && entry->state == RINFS_PAGE_CACHE_CLEAN) {
+            rinfs_page_cache_shadow_record_eviction_locked(cache, entry);
             rinfs_page_cache_discard_locked(cache, entry);
             ++cache->evictions;
         }
