@@ -10707,24 +10707,17 @@ static int rinfs_block_alloc_unscoped(RinFS_Mount* mount, uint64_t* block) {
     int write_error = rinfs_mount_prepare_write(mount);
     if (write_error != RINFS_OK) return write_error;
     uint32_t block_size = mount->sb.s_block_size;
-    uint8_t* bitmap = (uint8_t*)rinfs_malloc(block_size);
+    uint8_t* bitmap = mount->block_allocation_bitmap_buffer;
     if (!bitmap) return RINFS_ERR_NOMEM;
     int lock_err = rinfs_block_allocation_lock(mount);
-    if (lock_err != RINFS_OK) {
-        rinfs_free(bitmap);
-        return lock_err;
-    }
+    if (lock_err != RINFS_OK) return lock_err;
     if (mount->readonly) {
-        int release_err = rinfs_block_allocation_unlock_status(
+        return rinfs_block_allocation_unlock_status(
             mount, RINFS_ERR_ROFS);
-        rinfs_free(bitmap);
-        return release_err;
     }
     if (mount->sb.s_free_blocks == 0u) {
-        int release_err = rinfs_block_allocation_unlock_status(
+        return rinfs_block_allocation_unlock_status(
             mount, RINFS_ERR_NOSPC);
-        rinfs_free(bitmap);
-        return release_err;
     }
 
     /* Search from the boot-local hint, then wrap once. The allocation lock
@@ -10752,10 +10745,8 @@ static int rinfs_block_alloc_unscoped(RinFS_Mount* mount, uint64_t* block) {
             first_bitmap = range_start / bits_per_block;
             last_bitmap = (range_end - 1u) / bits_per_block;
             if (last_bitmap >= bitmap_blocks) {
-                int err = rinfs_block_allocation_unlock_status(
+                return rinfs_block_allocation_unlock_status(
                     mount, RINFS_ERR_CORRUPT);
-                rinfs_free(bitmap);
-                return err;
             }
 
             for (bm_block = first_bitmap; bm_block <= last_bitmap;
@@ -10770,9 +10761,7 @@ static int rinfs_block_alloc_unscoped(RinFS_Mount* mount, uint64_t* block) {
                 err = rinfs_block_read(
                     mount, mount->sb.s_block_bitmap + bm_block, bitmap);
                 if (err != RINFS_OK) {
-                    err = rinfs_block_allocation_unlock_status(mount, err);
-                    rinfs_free(bitmap);
-                    return err;
+                    return rinfs_block_allocation_unlock_status(mount, err);
                 }
 
                 for (relative = scan_start; relative < scan_end; ++relative) {
@@ -10788,9 +10777,7 @@ static int rinfs_block_alloc_unscoped(RinFS_Mount* mount, uint64_t* block) {
                         RINFS_ALLOCATOR_RECOVERY_BLOCK_ALLOC_ROLLBACK,
                         blk, 0u);
                     if (err != RINFS_OK) {
-                        err = rinfs_block_allocation_unlock_status(mount, err);
-                        rinfs_free(bitmap);
-                        return err;
+                        return rinfs_block_allocation_unlock_status(mount, err);
                     }
 
                     bitmap[byte] |= mask;
@@ -10802,26 +10789,21 @@ static int rinfs_block_alloc_unscoped(RinFS_Mount* mount, uint64_t* block) {
                                 mount, 0);
                         err = recovery_err != RINFS_OK ? recovery_err : err;
                         err = rinfs_block_allocation_unlock_status(mount, err);
-                        rinfs_free(bitmap);
                         return err;
                     }
                     err = rinfs_allocator_recovery_commit_locked(
                         mount, 0,
                         RINFS_ALLOCATOR_RECOVERY_BLOCK_ALLOC_ROLLBACK, blk);
                     if (err != RINFS_OK) {
-                        err = rinfs_block_allocation_unlock_status(mount, err);
-                        rinfs_free(bitmap);
-                        return err;
+                        return rinfs_block_allocation_unlock_status(mount, err);
                     }
                     mount->sb.s_free_blocks--;
                     mount->block_allocation_cursor =
                         blk + 1u < mount->sb.s_block_count
                             ? blk + 1u : reserved_end;
                     *block = blk;
-                    err = rinfs_block_allocation_unlock_status(
+                    return rinfs_block_allocation_unlock_status(
                         mount, RINFS_OK);
-                    rinfs_free(bitmap);
-                    return err;
                 }
             }
         }
@@ -10829,7 +10811,6 @@ static int rinfs_block_alloc_unscoped(RinFS_Mount* mount, uint64_t* block) {
 
     int result = rinfs_block_allocation_unlock_status(
         mount, RINFS_ERR_NOSPC);
-    rinfs_free(bitmap);
     return result;
 }
 
@@ -18736,6 +18717,12 @@ static int rinfs_mount_free_runtime_buffers(RinFS_Mount* mount) {
         if (released) mount->shared_allocation_recovery_logs = NULL;
         if (error != RINFS_OK) return error;
     }
+    if (mount->block_allocation_bitmap_buffer) {
+        error = rinfs_mount_runtime_free(
+            mount, mount->block_allocation_bitmap_buffer, &released);
+        if (released) mount->block_allocation_bitmap_buffer = NULL;
+        if (error != RINFS_OK) return error;
+    }
     if (mount->block_buffer) {
         error = rinfs_mount_runtime_free(mount, mount->block_buffer,
                                          &released);
@@ -18750,6 +18737,7 @@ static int rinfs_mount_runtime_buffers_pending(const RinFS_Mount* mount) {
                      mount->directory_index || mount->inode_cache ||
                      mount->shared_inode_table_recovery_logs ||
                      mount->shared_allocation_recovery_logs ||
+                     mount->block_allocation_bitmap_buffer ||
                      mount->block_buffer);
 }
 
@@ -19046,6 +19034,12 @@ static int rinfs_mount_sized_io_unleased(
         mount, mount->sb.s_block_size, 0u, &allocation_error);
     if (!mount->block_buffer) {
         return allocation_error;
+    }
+    mount->block_allocation_bitmap_buffer =
+        (uint8_t*)rinfs_mount_runtime_alloc(
+            mount, mount->sb.s_block_size, 0u, &allocation_error);
+    if (!mount->block_allocation_bitmap_buffer) {
+        return rinfs_mount_abort_with_cleanup(mount, allocation_error);
     }
     if (mount->shared_mapping_base) {
         size_t recovery_bytes = sizeof(RinFS_InodeTableRecoveryLog) *

@@ -764,6 +764,8 @@ struct RinFS_Mount {
     
     /* Buffers */
     uint8_t*         block_buffer;
+    /* Reused only while block_allocation_lock is held. */
+    uint8_t*         block_allocation_bitmap_buffer;
     uint32_t         buffer_block;
     int              buffer_dirty;
 
