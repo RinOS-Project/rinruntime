@@ -11,7 +11,7 @@
     },
     "libunicode": {
       "url": "https://github.com/RinOS-Project/libunicode",
-      "revision": "2c00b140b4e80de407bfef7f404be3055d3dbe66",
+      "revision": "d5c86805c03b69558c8e809f397664580d41e12b",
       "checkout": "../libunicode",
       "corePath": "public-base/libs/libunicode",
       "requiredPaths": ["core.c", "locale_adapter.c", "rin_unicode.h"]
