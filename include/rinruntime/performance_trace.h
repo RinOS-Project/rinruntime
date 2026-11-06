@@ -74,6 +74,8 @@ typedef enum RinPerformanceTraceEvent {
     RIN_TRACE_UNIX_QUEUE_FREE,
     /* arg0=successful HELLO duration ns, arg1=compositor client owner id. */
     RIN_TRACE_COMPOSITOR_HANDSHAKE,
+    /* arg0=ingress ifindex, arg1=(EtherType << 32) | packet length. */
+    RIN_TRACE_XDP_ABORTED,
     RIN_TRACE_EVENT_COUNT
 } RinPerformanceTraceEvent;
 
