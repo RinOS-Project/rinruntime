@@ -18,7 +18,7 @@
     },
     "libc": {
       "url": "https://github.com/RinOS-Project/libc.git",
-      "revision": "ac9340b657e0dcfcabdfb08fdd62be531e6e4d87",
+      "revision": "689277e82bf0ff8e475908de69e4b2ccc253c687",
       "checkout": "../libc",
       "corePath": "public-base/libs/libc",
       "requiredPaths": ["errno.h", "poll.h", "sys/syscall.h"],
@@ -26,7 +26,7 @@
     },
     "libcxx": {
       "url": "https://github.com/RinOS-Project/libcxx.git",
-      "revision": "99b4faf3e3aecbb89491f8e43d1fd9151cb89671",
+      "revision": "95f9adc4d3590232857407e4d1de07d151c45d77",
       "checkout": "../libcxx",
       "corePath": "public-base/libs/libcxx",
       "requiredPaths": ["cstddef.h", "cstdint.h", "limits.h", "string.h", "vector.h"],
@@ -57,7 +57,7 @@
     },
     "rinos-sdk": {
       "url": "https://github.com/RinOS-Project/RinOS-SDK",
-      "revision": "82db6aca28bc4dbe18a28ede77fcfe99627748e4",
+      "revision": "4a7a740eee22ea0cebeddb68770d7c46bf41d844",
       "checkout": "../../RinOS-SDK",
       "corePath": "public-base/RinOS-SDK",
       "requiredPaths": ["include/rin/abi.h", "include/rin/crash_service.h"],
@@ -96,7 +96,7 @@
     },
     "ringpu": {
       "url": "https://github.com/RinOS-Project/RinGPU",
-      "revision": "63377fca6f335e54a0cfe916816202ac6d5c2b05",
+      "revision": "83b9451664979d38ea85518385b75a858b39fed7",
       "checkout": "../RinGPU",
       "corePath": "public-base/libs/RinGPU",
       "requiredPaths": ["include/ringpu/ringpu.h"],
