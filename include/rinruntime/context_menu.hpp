@@ -72,6 +72,7 @@ class ContextMenuModel {
     int32_t parent_item_path_[kMaximumDepth] = {};
     ContextMenuRect parent_row_path_[kMaximumDepth] = {};
     ContextMenuRect menu_bounds_path_[kMaximumDepth] = {};
+    size_t first_visible_path_[kMaximumDepth] = {};
     size_t depth_ = 0u;
     int32_t active_index_ = -1;
     size_t first_visible_ = 0u;
@@ -172,23 +173,33 @@ class ContextMenuModel {
         return -1;
     }
 
-    ContextMenuRect rowRect(size_t index) const {
+    ContextMenuRect rowRectAtDepth(size_t level, size_t index) const {
         ContextMenuRect row;
-        if (!open_ || index < first_visible_ || row_height_ <= 0) return row;
-        const size_t visible_index = index - first_visible_;
+        if (!open_ || level >= depth_ || row_height_ <= 0) return row;
+        const int32_t menu_index = menuIndex(menu_path_[level]);
+        if (menu_index < 0 ||
+            index >= menus_[(size_t)menu_index].items.size()) return row;
+        const size_t first_visible = level + 1u == depth_
+            ? first_visible_ : first_visible_path_[level];
+        if (index < first_visible) return row;
+        const size_t visible_index = index - first_visible;
         if (visible_index > (size_t)(INT32_MAX / row_height_)) return row;
-        row.x = bounds_.x + padding_;
-        row.y = bounds_.y + padding_ +
+        const ContextMenuRect& menu_bounds = menu_bounds_path_[level];
+        row.x = menu_bounds.x + padding_;
+        row.y = menu_bounds.y + padding_ +
                 (int32_t)visible_index * row_height_;
-        row.width = bounds_.width - 2 * padding_;
+        row.width = menu_bounds.width - 2 * padding_;
         row.height = row_height_;
-        const MenuLevel* current = currentMenu();
-        if (!current || index >= current->items.size() ||
-            row.y < bounds_.y + padding_ ||
-            row.y >= bounds_.y + bounds_.height - padding_) return {};
-        if (row.y + row.height > bounds_.y + bounds_.height - padding_)
-            row.height = bounds_.y + bounds_.height - padding_ - row.y;
+        if (row.y < menu_bounds.y + padding_ ||
+            row.y >= menu_bounds.y + menu_bounds.height - padding_) return {};
+        if (row.y + row.height > menu_bounds.y + menu_bounds.height - padding_)
+            row.height = menu_bounds.y + menu_bounds.height - padding_ - row.y;
         return row;
+    }
+
+    ContextMenuRect rowRect(size_t index) const {
+        return depth_ == 0u ? ContextMenuRect{}
+                            : rowRectAtDepth(depth_ - 1u, index);
     }
 
     void placeRoot() {
@@ -258,6 +269,7 @@ class ContextMenuModel {
         if (submenu_id == 0u || menuIndex(submenu_id) < 0) return false;
         for (size_t level = 0u; level < depth_; ++level)
             if (menu_path_[level] == submenu_id) return false;
+        first_visible_path_[depth_ - 1u] = first_visible_;
         parent_item_path_[depth_] = (int32_t)item_index;
         parent_row_path_[depth_] = rowRect(item_index);
         menu_bounds_path_[depth_ - 1u] = bounds_;
@@ -272,10 +284,12 @@ class ContextMenuModel {
 
     bool popSubmenu() {
         if (depth_ <= 1u) return false;
+        const size_t child_depth = depth_;
         --depth_;
         clearSelection();
         bounds_ = menu_bounds_path_[depth_ - 1u];
-        select(parent_item_path_[depth_]);
+        first_visible_ = first_visible_path_[depth_ - 1u];
+        select(parent_item_path_[child_depth - 1u]);
         return true;
     }
 
@@ -377,6 +391,13 @@ public:
             row_height > screen_height || width <= 2 * padding ||
             screen_width - 2 * padding <= 2 * padding)
             return false;
+        for (size_t level = 0u; level < kMaximumDepth; ++level) {
+            menu_path_[level] = 0u;
+            parent_item_path_[level] = -1;
+            parent_row_path_[level] = {};
+            menu_bounds_path_[level] = {};
+            first_visible_path_[level] = 0u;
+        }
         open_ = true;
         owner_cookie_ = owner_cookie;
         owner_generation_ = owner_generation;
@@ -417,13 +438,49 @@ public:
         select((int32_t)index);
         return active_index_ == (int32_t)index;
     }
+    bool selectItemAtDepth(size_t level, size_t index) {
+        if (!open_ || level >= depth_) return false;
+        const int32_t menu_index = menuIndex(menu_path_[level]);
+        if (menu_index < 0 ||
+            index >= menus_[(size_t)menu_index].items.size()) return false;
+        const ContextMenuItem& item =
+            menus_[(size_t)menu_index].items[index];
+        if (item.separator || !item.enabled) return false;
+        if (level + 1u < depth_) {
+            depth_ = level + 1u;
+            bounds_ = menu_bounds_path_[level];
+            clearSelection();
+            first_visible_ = first_visible_path_[level];
+        }
+        select((int32_t)index);
+        return active_index_ == (int32_t)index;
+    }
     uint64_t currentMenuId() const {
         return depth_ == 0u ? 0u : menu_path_[depth_ - 1u];
     }
     const ContextMenuRect& bounds() const { return bounds_; }
+    size_t openMenuCount() const { return open_ ? depth_ : 0u; }
+    uint64_t menuIdAtDepth(size_t level) const {
+        return !open_ || level >= depth_ ? 0u : menu_path_[level];
+    }
+    const ContextMenuRect& boundsAtDepth(size_t level) const {
+        static const ContextMenuRect empty;
+        return !open_ || level >= depth_ ? empty : menu_bounds_path_[level];
+    }
+    int32_t activeIndexAtDepth(size_t level) const {
+        if (!open_ || level >= depth_) return -1;
+        return level + 1u == depth_ ? active_index_
+                                     : parent_item_path_[level + 1u];
+    }
     const std::vector<ContextMenuItem>& items(uint64_t menu_id) const {
         static const std::vector<ContextMenuItem> empty;
         int32_t index = menuIndex(menu_id);
+        return index < 0 ? empty : menus_[(size_t)index].items;
+    }
+    const std::vector<ContextMenuItem>& itemsAtDepth(size_t level) const {
+        static const std::vector<ContextMenuItem> empty;
+        if (!open_ || level >= depth_) return empty;
+        int32_t index = menuIndex(menu_path_[level]);
         return index < 0 ? empty : menus_[(size_t)index].items;
     }
     const std::vector<ContextMenuItem>& currentItems() const {
@@ -432,6 +489,9 @@ public:
         return current ? current->items : empty;
     }
     ContextMenuRect itemBounds(size_t index) const { return rowRect(index); }
+    ContextMenuRect itemBoundsAtDepth(size_t level, size_t index) const {
+        return rowRectAtDepth(level, index);
+    }
 
     int32_t hitTest(int32_t x, int32_t y) const {
         if (!open_ || !bounds_.contains(x, y)) return -1;
@@ -450,9 +510,13 @@ public:
             const size_t index = level - 1u;
             if (!menu_bounds_path_[index].contains(x, y)) continue;
             if (index + 1u != depth_) {
+                const size_t old_depth = depth_;
                 depth_ = index + 1u;
                 bounds_ = menu_bounds_path_[index];
                 clearSelection();
+                first_visible_ = first_visible_path_[index];
+                if (depth_ < old_depth)
+                    select(parent_item_path_[depth_]);
             }
             return true;
         }
