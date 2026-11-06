@@ -145,7 +145,15 @@ int rin_crash_summary_get_local(RinCrashSummaryV1* summary)
 int rin_crash_history_get_local(RinCrashHistoryQueryV1* query)
 {
     if (query == NULL) return (int)RIN_RESULT_INVALID_ARGUMENT;
+    if (query->struct_size != sizeof(*query) ||
+        (query->version != RIN_CRASH_HISTORY_QUERY_VERSION &&
+         query->version != RIN_CRASH_HISTORY_QUERY_VERSION_LEGACY) ||
+        query->capacity == 0u ||
+        query->capacity > RIN_CRASH_HISTORY_MAX_RECORDS ||
+        query->retention_notice_pending != 0u)
+        return (int)RIN_RESULT_INVALID_ARGUMENT;
     query->record_count = 0u;
+    query->retention_notice_pending = 0u;
     summary_zero(query->records, (uint32_t)sizeof(query->records));
 #if defined(_WIN32)
     return (int)RIN_RESULT_NOT_SUPPORTED;
@@ -156,6 +164,7 @@ int rin_crash_history_get_local(RinCrashHistoryQueryV1* query)
                        (uintptr_t)sizeof(*query));
     if (result != (intptr_t)RIN_RESULT_OK) {
         query->record_count = 0u;
+        query->retention_notice_pending = 0u;
         summary_zero(query->records, (uint32_t)sizeof(query->records));
     }
     return (int)result;
@@ -196,6 +205,25 @@ int rin_crash_history_ack_local(uint64_t sequence)
     summary_zero(&ack, (uint32_t)sizeof(ack));
     ack.struct_size = (uint32_t)sizeof(ack);
     ack.version = RIN_CRASH_HISTORY_ACK_VERSION;
+    ack.sequence = sequence;
+#if defined(_WIN32)
+    result = (intptr_t)RIN_RESULT_NOT_SUPPORTED;
+#else
+    result = _syscall2((uintptr_t)RIN_SYS_CRASH_SUMMARY_GET,
+                       (uintptr_t)&ack, (uintptr_t)sizeof(ack));
+#endif
+    summary_zero(&ack, (uint32_t)sizeof(ack));
+    return (int)result;
+}
+
+int rin_crash_history_ack_retention_notice_local(uint64_t sequence)
+{
+    RinCrashHistoryAckV1 ack;
+    intptr_t result;
+    summary_zero(&ack, (uint32_t)sizeof(ack));
+    ack.struct_size = (uint32_t)sizeof(ack);
+    ack.version = RIN_CRASH_HISTORY_ACK_VERSION;
+    ack.reserved = RIN_CRASH_HISTORY_ACK_FLAG_RETENTION_NOTICE;
     ack.sequence = sequence;
 #if defined(_WIN32)
     result = (intptr_t)RIN_RESULT_NOT_SUPPORTED;
