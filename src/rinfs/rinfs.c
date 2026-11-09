@@ -7408,6 +7408,51 @@ static int rinfs_page_cache_sync(RinFS_Mount* mount, uint64_t inode_num,
     }
 }
 
+/* Report pending while a page in the selected identity/range is being
+ * migrated or written back. This is deliberately wait-only: it does not
+ * claim dirty entries or start block I/O. */
+static int rinfs_page_cache_wait(RinFS_Mount* mount, uint64_t inode_num,
+                                 uint32_t inode_generation,
+                                 uint64_t content_version,
+                                 uint64_t range_page_start,
+                                 uint64_t page_end) {
+    RinFS_PageCache* cache;
+    uint32_t index;
+    int pending = 0;
+    int result;
+    if (!mount || !mount->page_cache) return RINFS_OK;
+    cache = mount->page_cache;
+    result = rinfs_page_cache_lock(cache);
+    if (result != RINFS_OK) return result;
+    for (index = 0u; index < RINFS_PAGE_CACHE_CAPACITY; ++index) {
+        RinFS_PageCacheEntry* entry = &cache->entries[index];
+        if (!entry->valid || entry->page_index < range_page_start ||
+            (inode_num != 0u && entry->inode_num != inode_num) ||
+            (inode_generation != 0u &&
+             entry->inode_generation != inode_generation) ||
+            (content_version != 0u &&
+             entry->content_version != content_version) ||
+            (page_end != 0u && entry->page_index >= page_end))
+            continue;
+        if (entry->migrating ||
+            entry->state == RINFS_PAGE_CACHE_WRITEBACK) {
+            pending = 1;
+            continue;
+        }
+        if (entry->writeback_error != RINFS_OK &&
+            entry->state == RINFS_PAGE_CACHE_DIRTY) {
+            result = entry->writeback_error;
+            break;
+        }
+    }
+    {
+        int unlock_error = rinfs_page_cache_unlock(cache);
+        if (unlock_error != RINFS_OK) return unlock_error;
+    }
+    if (result != RINFS_OK) return result;
+    return pending ? RINFS_ERR_PENDING : RINFS_OK;
+}
+
 static int rinfs_page_cache_apply_advice_unscoped(
     RinFS_Mount* mount, uint64_t inode_num, uint64_t offset,
     uint64_t length, uint32_t advice) {
@@ -25834,7 +25879,7 @@ int rinfs_fsync(RinFS_File* file) {
 }
 
 int rinfs_sync_file_range(RinFS_File* file, uint64_t offset,
-                          uint64_t length) {
+                          uint64_t length, uint32_t flags) {
     RinFS_CloseReferenceOperationLease operation;
     RinFS_ContentLeaseNode* content_lease = NULL;
     RinFS_Inode inode;
@@ -25845,6 +25890,8 @@ int rinfs_sync_file_range(RinFS_File* file, uint64_t offset,
     int content_release_result;
     int operation_release_result;
 
+    if ((flags & ~RINFS_SYNC_FILE_RANGE_KNOWN_FLAGS) != 0u)
+        return RINFS_ERR_INVAL;
     if (length != 0u && offset > UINT64_MAX - length)
         return RINFS_ERR_OVERFLOW;
     result = rinfs_file_operation_begin(file, &operation);
@@ -25874,12 +25921,35 @@ int rinfs_sync_file_range(RinFS_File* file, uint64_t offset,
         uint64_t range_end = offset + length;
         page_end = range_end / RINFS_PAGE_CACHE_PAGE_SIZE;
         if (range_end % RINFS_PAGE_CACHE_PAGE_SIZE != 0u) ++page_end;
+    } else if (offset >= inode.i_size) {
+        /* A zero-length range ends at EOF; an offset at or beyond EOF is
+         * empty and must not be treated as the cache owner's unbounded end. */
+        result = RINFS_OK;
+        goto sync_file_range_release_content;
+    } else {
+        page_end = inode.i_size / RINFS_PAGE_CACHE_PAGE_SIZE;
+        if (inode.i_size % RINFS_PAGE_CACHE_PAGE_SIZE != 0u) ++page_end;
     }
-    result = rinfs_page_cache_sync(
-        file->mount, file->inode_num, inode.i_generation,
-        rinfs_mount_has_content_versions(file->mount)
-            ? rinfs_inode_content_version_raw(&inode) : 0u,
-        first_page, page_end, 0u);
+    {
+        uint64_t content_version = rinfs_mount_has_content_versions(file->mount)
+            ? rinfs_inode_content_version_raw(&inode) : 0u;
+        if ((flags & RINFS_SYNC_FILE_RANGE_WAIT_BEFORE) != 0u) {
+            result = rinfs_page_cache_wait(
+                file->mount, file->inode_num, inode.i_generation,
+                content_version, first_page, page_end);
+            if (result != RINFS_OK)
+                goto sync_file_range_release_content;
+        }
+        if ((flags & RINFS_SYNC_FILE_RANGE_WRITE) != 0u) {
+            /* The cache owner completes the selected data writeback before
+             * returning, so WAIT_AFTER is also satisfied for this backend. */
+            result = rinfs_page_cache_sync(
+                file->mount, file->inode_num, inode.i_generation,
+                content_version, first_page, page_end, 0u);
+        } else {
+            result = RINFS_OK;
+        }
+    }
 sync_file_range_release_content:
     content_release_result = rinfs_content_lease_release(
         file->mount, file->inode_num, file->inode.i_generation,

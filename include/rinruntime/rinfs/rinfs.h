@@ -1821,11 +1821,20 @@ int64_t rinfs_tell(RinFS_File* file);
  * file description's current position. */
 int rinfs_truncate(RinFS_File* file, uint64_t size);
 int rinfs_fsync(RinFS_File* file);
-/* Synchronously write back dirty cache pages intersecting [offset, offset +
- * length). A zero length extends through EOF. This does not commit unrelated
- * inode metadata or flush the device cache; use fsync() for that boundary. */
+/* Linux sync_file_range data-only range controls. A zero length extends
+ * through EOF. WRITE performs synchronous range writeback; WAIT_BEFORE waits
+ * for matching in-flight writeback without starting new I/O, and WAIT_AFTER
+ * is satisfied before return when WRITE is requested. This does not commit
+ * unrelated inode metadata or flush the device cache; use fsync() for that
+ * boundary. */
+#define RINFS_SYNC_FILE_RANGE_WAIT_BEFORE (1u << 0)
+#define RINFS_SYNC_FILE_RANGE_WRITE       (1u << 1)
+#define RINFS_SYNC_FILE_RANGE_WAIT_AFTER  (1u << 2)
+#define RINFS_SYNC_FILE_RANGE_KNOWN_FLAGS \
+    (RINFS_SYNC_FILE_RANGE_WAIT_BEFORE | RINFS_SYNC_FILE_RANGE_WRITE | \
+     RINFS_SYNC_FILE_RANGE_WAIT_AFTER)
 int rinfs_sync_file_range(RinFS_File* file, uint64_t offset,
-                          uint64_t length);
+                          uint64_t length, uint32_t flags);
 
 /* Directory operations */
 /* Pin and close-reference publication is one transaction. If an error is
