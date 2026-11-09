@@ -885,6 +885,9 @@ struct RinFS_Mount {
      * can distinguish a live owner's count from a stale prior generation. */
     uint64_t           restore_operation_owner_cookies[
                            RINFS_SHARED_OWNER_CAPACITY];
+    /* Last shared-volume cache generation observed while holding the
+     * module-local volume gate. Zero means no coherent observation yet. */
+    uint64_t           volume_cache_generation;
 };
 
 #define RINFS_SHARED_OWNER_LEDGER_ALIGNMENT 16u
