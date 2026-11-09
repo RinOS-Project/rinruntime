@@ -12705,10 +12705,9 @@ int rinfs_xattr_copy(RinFS_Mount* source_mount, uint64_t source_ino,
     if (source_mount == NULL || destination_mount == NULL ||
         !source_mount->mounted || !destination_mount->mounted ||
         destination_mount->readonly) return RINFS_ERR_INVAL;
-    if (source_mount == destination_mount && source_ino == destination_ino)
-        return RINFS_OK;
     same_volume = source_mount->dev_id == destination_mount->dev_id &&
         source_mount->dev_offset == destination_mount->dev_offset;
+    if (same_volume && source_ino == destination_ino) return RINFS_OK;
     result = rinfs_mount_operation_pair_scope_begin(
         source_mount, destination_mount, &operation);
     if (result != RINFS_OK) return result;
@@ -12951,10 +12950,9 @@ int rinfs_inode_copy_persistent_flags(RinFS_Mount* source_mount,
     if (source_mount == NULL || destination_mount == NULL ||
         !source_mount->mounted || !destination_mount->mounted ||
         destination_mount->readonly) return RINFS_ERR_INVAL;
-    if (source_mount == destination_mount && source_ino == destination_ino)
-        return RINFS_OK;
     same_volume = source_mount->dev_id == destination_mount->dev_id &&
         source_mount->dev_offset == destination_mount->dev_offset;
+    if (same_volume && source_ino == destination_ino) return RINFS_OK;
     result = rinfs_mount_operation_pair_scope_begin(
         source_mount, destination_mount, &operation);
     if (result != RINFS_OK) return result;
