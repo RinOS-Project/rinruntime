@@ -12232,12 +12232,29 @@ done:
     }
 }
 
+static int rinfs_xattr_get_internal(
+    RinFS_Mount* mount, uint64_t ino, const char* name,
+    uint32_t name_length, void* value, uint32_t value_capacity,
+    uint32_t* value_length_out);
+
 int rinfs_xattr_set_flags(RinFS_Mount* mount, uint64_t ino, const char* name,
                           uint32_t name_length, const void* value,
                           uint32_t value_length, uint32_t flags) {
-    return rinfs_xattr_set_flags_internal(
+    RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
+    int error;
+    if (mount == NULL || !mount->mounted) return RINFS_ERR_INVAL;
+    error = rinfs_mount_operation_scope_begin(mount, &operation);
+    if (error != RINFS_OK) return error;
+    error = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (error != RINFS_OK)
+        return rinfs_mount_operation_scope_finish(&operation, error);
+    error = rinfs_xattr_set_flags_internal(
         mount, ino, name, name_length, value, value_length, flags,
         0, 0u, 0, 0u, 0u, 0);
+    error = (int)rinfs_volume_operation_scope_finish_mutation(
+        &volume_operation, error);
+    return rinfs_mount_operation_scope_finish(&operation, error);
 }
 
 int rinfs_xattr_set_flags_layerfs_directory_overlay(
@@ -12249,9 +12266,20 @@ int rinfs_xattr_set_flags_layerfs_directory_overlay(
         rinfs_memcmp(name, default_acl_name, sizeof(default_acl_name) - 1u) !=
             0)
         return RINFS_ERR_INVAL;
-    return rinfs_xattr_set_flags_internal(
+    if (mount == NULL || !mount->mounted) return RINFS_ERR_INVAL;
+    RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
+    int error = rinfs_mount_operation_scope_begin(mount, &operation);
+    if (error != RINFS_OK) return error;
+    error = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (error != RINFS_OK)
+        return rinfs_mount_operation_scope_finish(&operation, error);
+    error = rinfs_xattr_set_flags_internal(
         mount, ino, name, name_length, value, value_length, flags,
         0, 0u, 0, 0u, 0u, 1);
+    error = (int)rinfs_volume_operation_scope_finish_mutation(
+        &volume_operation, error);
+    return rinfs_mount_operation_scope_finish(&operation, error);
 }
 
 static int rinfs_inode_read_unscoped(RinFS_Mount* mount, uint64_t ino,
@@ -12280,7 +12308,7 @@ int rinfs_inode_set_mode(RinFS_Mount* mount, uint64_t ino,
     result = rinfs_inode_read_internal(mount, ino, &observed);
     if (result != RINFS_OK) goto done;
     observed_generation = observed.i_generation;
-    result = rinfs_xattr_get(
+    result = rinfs_xattr_get_internal(
         mount, ino, access_name, (uint32_t)sizeof(access_name) - 1u,
         NULL, 0u, &acl_size);
     if (result == RINFS_ERR_NOENT) {
@@ -12311,7 +12339,7 @@ int rinfs_inode_set_mode(RinFS_Mount* mount, uint64_t ino,
         result = RINFS_ERR_NOMEM;
         goto done;
     }
-    result = rinfs_xattr_get(
+    result = rinfs_xattr_get_internal(
         mount, ino, access_name, (uint32_t)sizeof(access_name) - 1u,
         acl, acl_size, &acl_size);
     if (result == RINFS_OK && !rinfs_posix_acl_wire_chmod(
@@ -12351,9 +12379,10 @@ static void rinfs_xattr_output_clear(void* output, uint32_t capacity) {
         rinfs_memset(output, 0, clear_size);
 }
 
-int rinfs_xattr_get(RinFS_Mount* mount, uint64_t ino, const char* name,
-                    uint32_t name_length, void* value,
-                    uint32_t value_capacity, uint32_t* value_length_out) {
+static int rinfs_xattr_get_internal(
+    RinFS_Mount* mount, uint64_t ino, const char* name,
+    uint32_t name_length, void* value, uint32_t value_capacity,
+    uint32_t* value_length_out) {
     RinFS_MountOperationScope operation = {0};
     RinFS_ContentLeaseNode* inode_lease = NULL;
     RinFS_Inode inode;
@@ -12513,9 +12542,41 @@ done:
     }
 }
 
+int rinfs_xattr_get(RinFS_Mount* mount, uint64_t ino, const char* name,
+                    uint32_t name_length, void* value,
+                    uint32_t value_capacity, uint32_t* value_length_out) {
+    RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
+    int result;
+    rinfs_xattr_output_clear(value, value_capacity);
+    if (value_length_out != NULL) *value_length_out = 0u;
+    if (mount == NULL || !mount->mounted) return RINFS_ERR_INVAL;
+    result = rinfs_mount_operation_scope_begin(mount, &operation);
+    if (result != RINFS_OK) return result;
+    result = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (result != RINFS_OK) {
+        result = rinfs_mount_operation_scope_finish(&operation, result);
+        rinfs_xattr_output_clear(value, value_capacity);
+        if (value_length_out != NULL) *value_length_out = 0u;
+        return result;
+    }
+    result = rinfs_xattr_get_internal(
+        mount, ino, name, name_length, value, value_capacity,
+        value_length_out);
+    result = (int)rinfs_volume_operation_scope_finish(
+        &volume_operation, result);
+    result = rinfs_mount_operation_scope_finish(&operation, result);
+    if (result != RINFS_OK && result != RINFS_ERR_NOSPC) {
+        rinfs_xattr_output_clear(value, value_capacity);
+        if (value_length_out != NULL) *value_length_out = 0u;
+    }
+    return result;
+}
+
 int rinfs_xattr_remove(RinFS_Mount* mount, uint64_t ino, const char* name,
                        uint32_t name_length) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
     RinFS_ContentLeaseNode* inode_lease = NULL;
     RinFS_Inode inode;
     uint8_t* block = NULL;
@@ -12532,6 +12593,8 @@ int rinfs_xattr_remove(RinFS_Mount* mount, uint64_t ino, const char* name,
         !rinfs_xattr_name_valid(name, name_length)) return RINFS_ERR_INVAL;
     result = rinfs_mount_operation_scope_begin(mount, &operation);
     if (result != RINFS_OK) return result;
+    result = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (result != RINFS_OK) goto done;
     result = rinfs_mount_prepare_write(mount);
     if (result != RINFS_OK) goto done;
     result = rinfs_inode_read_internal(mount, ino, &inode);
@@ -12586,6 +12649,8 @@ done:
             mount, ino, observed_generation, lease_token, 1);
         if (lease_error != RINFS_OK) result = lease_error;
     }
+    result = (int)rinfs_volume_operation_scope_finish_mutation(
+        &volume_operation, result);
     {
         int release_error = rinfs_mount_operation_scope_end(&operation);
         return release_error == RINFS_OK ? result : release_error;
@@ -12709,7 +12774,7 @@ static int rinfs_posix_acl_inherit_default(
     if (child_type == RINFS_FT_LNK) return RINFS_OK;
     result = rinfs_inode_read_internal(mount, parent_ino, &parent_inode);
     if (result != RINFS_OK) return result;
-    result = rinfs_xattr_get(
+    result = rinfs_xattr_get_internal(
         mount, parent_ino, default_name,
         (uint32_t)sizeof(default_name) - 1u, NULL, 0u, &default_size);
     if (result == RINFS_ERR_NOENT) return RINFS_OK;
@@ -12722,7 +12787,7 @@ static int rinfs_posix_acl_inherit_default(
         result = RINFS_ERR_NOMEM;
         goto inherit_done;
     }
-    result = rinfs_xattr_get(
+    result = rinfs_xattr_get_internal(
         mount, parent_ino, default_name,
         (uint32_t)sizeof(default_name) - 1u, default_acl, default_size,
         &default_size);
@@ -12751,16 +12816,16 @@ static int rinfs_posix_acl_inherit_default(
     }
     inherited_mode = (child_inode->i_mode & ~0777u) |
                      rinfs_posix_acl_wire_mode(access_acl, default_size);
-    result = rinfs_xattr_set_flags(
+    result = rinfs_xattr_set_flags_internal(
         mount, child_ino, access_name,
         (uint32_t)sizeof(access_name) - 1u, access_acl, default_size,
-        RINFS_XATTR_CREATE);
+        RINFS_XATTR_CREATE, 0, 0u, 0, 0u, 0u, 0);
     if (result != RINFS_OK) goto inherit_done;
     if (child_type == RINFS_FT_DIR) {
-        result = rinfs_xattr_set_flags(
+        result = rinfs_xattr_set_flags_internal(
             mount, child_ino, default_name,
             (uint32_t)sizeof(default_name) - 1u, default_acl, default_size,
-            RINFS_XATTR_CREATE);
+            RINFS_XATTR_CREATE, 0, 0u, 0, 0u, 0u, 0);
         if (result != RINFS_OK) goto inherit_done;
     }
     result = rinfs_inode_read_internal(mount, child_ino, child_inode);
@@ -22585,7 +22650,7 @@ static int rinfs_quota_index_read(RinFS_Mount* mount,
     int error;
     if (index_out != NULL) rinfs_memset(index_out, 0, sizeof(*index_out));
     if (mount == NULL || index_out == NULL) return RINFS_ERR_INVAL;
-    error = rinfs_xattr_get(
+    error = rinfs_xattr_get_internal(
         mount, RINFS_INODE_ROOT, RINFS_QUOTA_INDEX_XATTR,
         (uint32_t)sizeof(RINFS_QUOTA_INDEX_XATTR) - 1u,
         value, sizeof(value), &value_length);
@@ -22901,7 +22966,7 @@ static int rinfs_quota_record_load(RinFS_Mount* mount, uint32_t type,
             ? RINFS_ERR_NOENT : RINFS_ERR_CORRUPT;
     }
     if (error != RINFS_ERR_NOENT) return error;
-    error = rinfs_xattr_get(mount, RINFS_INODE_ROOT, key_buffer, key_length,
+    error = rinfs_xattr_get_internal(mount, RINFS_INODE_ROOT, key_buffer, key_length,
                             record_out, sizeof(*record_out), &value_length);
     if (error != RINFS_OK) return error;
     if (value_length != sizeof(*record_out) ||
@@ -23106,7 +23171,7 @@ static int rinfs_quota_table_load(RinFS_Mount* mount,
                 error = RINFS_ERR_CORRUPT;
                 goto legacy_done;
             }
-            error = rinfs_xattr_get(
+            error = rinfs_xattr_get_internal(
                 mount, RINFS_INODE_ROOT, name, name_length, &record,
                 sizeof(record), &value_length);
             if (error != RINFS_OK || value_length != sizeof(record) ||
