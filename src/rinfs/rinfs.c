@@ -24519,14 +24519,15 @@ done:
     return error;
 }
 
-static int rinfs_quota_create_begin(
+static int rinfs_quota_create_reserve_locked(
     RinFS_Mount* mount, uint64_t parent_ino, uint32_t uid, uint32_t gid,
     const char* name, uint64_t initial_block_units,
     RinFS_QuotaOperation* operation) {
     RinFS_Inode parent;
     int error;
-    error = rinfs_quota_operation_lock(mount, operation);
-    if (error != RINFS_OK) return error;
+    if (mount == NULL || operation == NULL || operation->locked == 0u ||
+        operation->mount != mount)
+        return RINFS_ERR_INVAL;
     error = rinfs_inode_read_internal(mount, parent_ino, &parent);
     if (error == RINFS_OK)
         error = rinfs_quota_operation_check(
@@ -24537,6 +24538,17 @@ static int rinfs_quota_create_begin(
     if (error == RINFS_OK && name != NULL)
         error = rinfs_quota_parent_growth_reserve(
             operation, parent_ino, name);
+    return error;
+}
+
+static int rinfs_quota_create_begin(
+    RinFS_Mount* mount, uint64_t parent_ino, uint32_t uid, uint32_t gid,
+    const char* name, uint64_t initial_block_units,
+    RinFS_QuotaOperation* operation) {
+    int error = rinfs_quota_operation_lock(mount, operation);
+    if (error != RINFS_OK) return error;
+    error = rinfs_quota_create_reserve_locked(
+        mount, parent_ino, uid, gid, name, initial_block_units, operation);
     if (error != RINFS_OK)
         return rinfs_quota_operation_end(operation, error);
     return RINFS_OK;
@@ -29077,6 +29089,7 @@ static int rinfs_create_owned_unscoped(
     char parent_path[RINFS_PATH_MAX];
     char name[RINFS_NAME_MAX + 1];
     uint64_t parent_ino;
+    RinFS_QuotaOperation quota_operation = {0};
     int path_len = 0;
     int last_slash = -1;
     int err;
@@ -29106,9 +29119,16 @@ static int rinfs_create_owned_unscoped(
         parent_path[last_slash] = '\0';
         rinfs_strcpy(name, path + last_slash + 1);
     }
-    err = rinfs_path_lookup(mount, parent_path, &parent_ino, NULL);
+    err = rinfs_quota_operation_lock(mount, &quota_operation);
     if (err != RINFS_OK) return err;
-    return rinfs_createat_owned(mount, parent_ino, name, mode, uid, gid, NULL);
+    err = rinfs_path_lookup_unscoped(mount, parent_path, &parent_ino, NULL);
+    if (err == RINFS_OK)
+        err = rinfs_quota_create_reserve_locked(
+            mount, parent_ino, uid, gid, name, 0u, &quota_operation);
+    if (err == RINFS_OK)
+        err = rinfs_createat_owned_unscoped(
+            mount, parent_ino, name, mode, uid, gid, NULL, NULL, NULL);
+    return rinfs_quota_operation_end(&quota_operation, err);
 }
 
 int rinfs_create_owned(RinFS_Mount* mount, const char* path, uint16_t mode,
@@ -29348,12 +29368,11 @@ static int rinfs_mkdir_owned_unscoped(
     char name[RINFS_NAME_MAX + 1];
     uint64_t parent_ino;
     uint64_t created_ino;
+    RinFS_QuotaOperation quota_operation = {0};
     int path_len;
     int last_slash = -1;
     int err;
     if (!mount || !mount->mounted || !path) return RINFS_ERR_INVAL;
-    err = rinfs_mount_prepare_write(mount);
-    if (err != RINFS_OK) return err;
     path_len = 0;
     while (path_len < RINFS_PATH_MAX && path[path_len] != '\0') ++path_len;
     if (path_len == 0 || path_len == RINFS_PATH_MAX) {
@@ -29385,10 +29404,22 @@ static int rinfs_mkdir_owned_unscoped(
         parent_path[last_slash] = '\0';
         rinfs_strcpy(name, path + last_slash + 1);
     }
-    err = rinfs_path_lookup(mount, parent_path, &parent_ino, NULL);
+    err = rinfs_quota_operation_lock(mount, &quota_operation);
     if (err != RINFS_OK) return err;
-    return rinfs_mkdirat_owned(mount, parent_ino, name, mode, uid, gid,
-                               &created_ino);
+    err = rinfs_mount_prepare_write(mount);
+    if (err == RINFS_OK)
+        err = rinfs_path_lookup_unscoped(
+            mount, parent_path, &parent_ino, NULL);
+    if (err == RINFS_OK)
+        err = rinfs_quota_create_reserve_locked(
+            mount, parent_ino, uid, gid, name,
+            mount->sb.s_block_size / RINFS_SECTOR_SIZE,
+            &quota_operation);
+    if (err == RINFS_OK)
+        err = rinfs_mkdirat_owned_unscoped(
+            mount, parent_ino, name, mode, uid, gid, NULL, &created_ino,
+            NULL);
+    return rinfs_quota_operation_end(&quota_operation, err);
 }
 
 int rinfs_mkdir_owned(RinFS_Mount* mount, const char* path, uint16_t mode,
