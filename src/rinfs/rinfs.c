@@ -37740,6 +37740,7 @@ int rinfs_lookup_cached(RinFS_Mount* mount, uint64_t dir_ino,
 int rinfs_check_allocation_metadata(RinFS_Mount* mount, uint32_t flags,
                                     RinFS_CheckReport* report) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
     int error;
     if (report) rinfs_memset(report, 0, sizeof(*report));
     if (!mount || !mount->mounted) {
@@ -37751,7 +37752,16 @@ int rinfs_check_allocation_metadata(RinFS_Mount* mount, uint32_t flags,
     }
     error = rinfs_mount_operation_scope_begin(mount, &operation);
     if (error != RINFS_OK) return error;
+    error = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (error != RINFS_OK) {
+        error = rinfs_mount_operation_scope_finish(&operation, error);
+        if (error != RINFS_OK && report)
+            rinfs_memset(report, 0, sizeof(*report));
+        return error;
+    }
     error = rinfs_check_allocation_metadata_unscoped(mount, flags, report);
+    error = (int)rinfs_volume_operation_scope_finish(
+        &volume_operation, error);
     error = rinfs_mount_operation_scope_finish(&operation, error);
     if (error != RINFS_OK && report)
         rinfs_memset(report, 0, sizeof(*report));
@@ -37760,6 +37770,7 @@ int rinfs_check_allocation_metadata(RinFS_Mount* mount, uint32_t flags,
 
 int rinfs_check_full(RinFS_Mount* mount, RinFS_FullCheckReport* report) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
     int error;
     if (report) rinfs_memset(report, 0, sizeof(*report));
     if (!mount || !mount->mounted) {
@@ -37770,7 +37781,16 @@ int rinfs_check_full(RinFS_Mount* mount, RinFS_FullCheckReport* report) {
     }
     error = rinfs_mount_operation_scope_begin(mount, &operation);
     if (error != RINFS_OK) return error;
+    error = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (error != RINFS_OK) {
+        error = rinfs_mount_operation_scope_finish(&operation, error);
+        if (error != RINFS_OK && report)
+            rinfs_memset(report, 0, sizeof(*report));
+        return error;
+    }
     error = rinfs_check_full_unscoped(mount, report);
+    error = (int)rinfs_volume_operation_scope_finish(
+        &volume_operation, error);
     error = rinfs_mount_operation_scope_finish(&operation, error);
     if (error != RINFS_OK && report)
         rinfs_memset(report, 0, sizeof(*report));
@@ -37780,6 +37800,7 @@ int rinfs_check_full(RinFS_Mount* mount, RinFS_FullCheckReport* report) {
 int rinfs_repair_full(RinFS_Mount* mount, uint32_t flags,
                       RinFS_FullCheckReport* report) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
     int error;
     if (report) rinfs_memset(report, 0, sizeof(*report));
     if (!mount || !mount->mounted) {
@@ -37790,7 +37811,16 @@ int rinfs_repair_full(RinFS_Mount* mount, uint32_t flags,
     }
     error = rinfs_mount_operation_scope_begin(mount, &operation);
     if (error != RINFS_OK) return error;
+    error = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (error != RINFS_OK) {
+        error = rinfs_mount_operation_scope_finish(&operation, error);
+        if (error != RINFS_OK && report)
+            rinfs_memset(report, 0, sizeof(*report));
+        return error;
+    }
     error = rinfs_repair_full_unscoped(mount, flags, report);
+    error = (int)rinfs_volume_operation_scope_finish_mutation(
+        &volume_operation, error);
     error = rinfs_mount_operation_scope_finish(&operation, error);
     if (error != RINFS_OK && report)
         rinfs_memset(report, 0, sizeof(*report));
