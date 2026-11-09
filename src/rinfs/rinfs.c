@@ -2247,6 +2247,10 @@ typedef struct RinFS_VolumeOperationScope {
     uint32_t active;
 } RinFS_VolumeOperationScope;
 
+static int rinfs_quota_reserve_inode_blocks_locked(
+    RinFS_Mount* mount, const RinFS_Inode* inode,
+    uint64_t block_units);
+
 /* Read paths use the same volume exclusion as quota-aware mutations. The
  * gate compares the module-local volume generation and drops this mount's
  * inode cache when another operation has advanced it. */
@@ -12201,6 +12205,32 @@ static int rinfs_xattr_publish_buffer(RinFS_Mount* mount, uint64_t ino,
     return result;
 }
 
+static int rinfs_xattr_set_arguments_valid(
+    RinFS_Mount* mount, const char* name, uint32_t name_length,
+    const void* value, uint32_t value_length, uint32_t flags,
+    int allow_default_acl_on_regular_overlay, int* is_posix_acl_out,
+    int* is_default_acl_out) {
+    int is_default_acl = 0;
+    int is_posix_acl = rinfs_xattr_is_posix_acl(
+        name, name_length, &is_default_acl);
+    if (is_posix_acl_out) *is_posix_acl_out = 0;
+    if (is_default_acl_out) *is_default_acl_out = 0;
+    if (mount == NULL || !mount->mounted ||
+        !rinfs_xattr_name_valid(name, name_length) ||
+        (value_length != 0u && value == NULL) ||
+        (flags & ~RINFS_XATTR_SET_FLAGS) != 0u ||
+        flags == RINFS_XATTR_SET_FLAGS ||
+        (allow_default_acl_on_regular_overlay != 0 &&
+         allow_default_acl_on_regular_overlay != 1) ||
+        (allow_default_acl_on_regular_overlay != 0 && !is_default_acl) ||
+        (is_posix_acl && !rinfs_posix_acl_wire_valid(
+             value, value_length, is_default_acl)))
+        return RINFS_ERR_INVAL;
+    if (is_posix_acl_out) *is_posix_acl_out = is_posix_acl;
+    if (is_default_acl_out) *is_default_acl_out = is_default_acl;
+    return RINFS_OK;
+}
+
 static int rinfs_xattr_set_flags_internal(
     RinFS_Mount* mount, uint64_t ino, const char* name,
     uint32_t name_length, const void* value, uint32_t value_length,
@@ -12226,20 +12256,11 @@ static int rinfs_xattr_set_flags_internal(
     int is_posix_acl;
     int found;
     int result;
-    is_posix_acl = rinfs_xattr_is_posix_acl(
-        name, name_length, &is_default_acl);
-    if (mount == NULL || !mount->mounted ||
-        !rinfs_xattr_name_valid(name, name_length) ||
-        (value_length != 0u && value == NULL) ||
-        (flags & ~RINFS_XATTR_SET_FLAGS) != 0u ||
-        flags == RINFS_XATTR_SET_FLAGS ||
-        (allow_default_acl_on_regular_overlay != 0 &&
-         allow_default_acl_on_regular_overlay != 1) ||
-        (allow_default_acl_on_regular_overlay != 0 && !is_default_acl) ||
-        (is_posix_acl && !rinfs_posix_acl_wire_valid(
-             value, value_length, is_default_acl))) {
-        return RINFS_ERR_INVAL;
-    }
+    result = rinfs_xattr_set_arguments_valid(
+        mount, name, name_length, value, value_length, flags,
+        allow_default_acl_on_regular_overlay, &is_posix_acl,
+        &is_default_acl);
+    if (result != RINFS_OK) return result;
     result = rinfs_mount_operation_scope_begin(mount, &operation);
     if (result != RINFS_OK) return result;
     result = rinfs_mount_prepare_write(mount);
@@ -12379,16 +12400,32 @@ int rinfs_xattr_set_flags(RinFS_Mount* mount, uint64_t ino, const char* name,
                           uint32_t value_length, uint32_t flags) {
     RinFS_MountOperationScope operation = {0};
     RinFS_VolumeOperationScope volume_operation = {0};
+    RinFS_Inode inode;
     int error;
-    if (mount == NULL || !mount->mounted) return RINFS_ERR_INVAL;
+    error = rinfs_xattr_set_arguments_valid(
+        mount, name, name_length, value, value_length, flags, 0, NULL, NULL);
+    if (error != RINFS_OK) return error;
     error = rinfs_mount_operation_scope_begin(mount, &operation);
     if (error != RINFS_OK) return error;
     error = rinfs_volume_operation_scope_begin(mount, &volume_operation);
     if (error != RINFS_OK)
         return rinfs_mount_operation_scope_finish(&operation, error);
-    error = rinfs_xattr_set_flags_internal(
-        mount, ino, name, name_length, value, value_length, flags,
-        0, 0u, 0, 0u, 0u, 0);
+    error = rinfs_mount_prepare_write(mount);
+    if (error == RINFS_OK)
+        error = rinfs_inode_read_internal(mount, ino, &inode);
+    if (error == RINFS_OK && inode.i_xattr_block == 0u &&
+        (flags & RINFS_XATTR_REPLACE) == 0u &&
+        value_length <= mount->sb.s_block_size -
+            RINFS_XATTR_HEADER_BYTES - RINFS_XATTR_RECORD_BYTES -
+            name_length) {
+        uint64_t block_units = mount->sb.s_block_size / RINFS_SECTOR_SIZE;
+        error = rinfs_quota_reserve_inode_blocks_locked(
+            mount, &inode, block_units);
+    }
+    if (error == RINFS_OK)
+        error = rinfs_xattr_set_flags_internal(
+            mount, ino, name, name_length, value, value_length, flags,
+            0, 0u, 0, 0u, 0u, 0);
     error = (int)rinfs_volume_operation_scope_finish_mutation(
         &volume_operation, error);
     return rinfs_mount_operation_scope_finish(&operation, error);
@@ -12403,17 +12440,33 @@ int rinfs_xattr_set_flags_layerfs_directory_overlay(
         rinfs_memcmp(name, default_acl_name, sizeof(default_acl_name) - 1u) !=
             0)
         return RINFS_ERR_INVAL;
-    if (mount == NULL || !mount->mounted) return RINFS_ERR_INVAL;
+    int error = rinfs_xattr_set_arguments_valid(
+        mount, name, name_length, value, value_length, flags, 1, NULL, NULL);
+    if (error != RINFS_OK) return error;
     RinFS_MountOperationScope operation = {0};
     RinFS_VolumeOperationScope volume_operation = {0};
-    int error = rinfs_mount_operation_scope_begin(mount, &operation);
+    RinFS_Inode inode;
+    error = rinfs_mount_operation_scope_begin(mount, &operation);
     if (error != RINFS_OK) return error;
     error = rinfs_volume_operation_scope_begin(mount, &volume_operation);
     if (error != RINFS_OK)
         return rinfs_mount_operation_scope_finish(&operation, error);
-    error = rinfs_xattr_set_flags_internal(
-        mount, ino, name, name_length, value, value_length, flags,
-        0, 0u, 0, 0u, 0u, 1);
+    error = rinfs_mount_prepare_write(mount);
+    if (error == RINFS_OK)
+        error = rinfs_inode_read_internal(mount, ino, &inode);
+    if (error == RINFS_OK && inode.i_xattr_block == 0u &&
+        (flags & RINFS_XATTR_REPLACE) == 0u &&
+        value_length <= mount->sb.s_block_size -
+            RINFS_XATTR_HEADER_BYTES - RINFS_XATTR_RECORD_BYTES -
+            name_length) {
+        uint64_t block_units = mount->sb.s_block_size / RINFS_SECTOR_SIZE;
+        error = rinfs_quota_reserve_inode_blocks_locked(
+            mount, &inode, block_units);
+    }
+    if (error == RINFS_OK)
+        error = rinfs_xattr_set_flags_internal(
+            mount, ino, name, name_length, value, value_length, flags,
+            0, 0u, 0, 0u, 0u, 1);
     error = (int)rinfs_volume_operation_scope_finish_mutation(
         &volume_operation, error);
     return rinfs_mount_operation_scope_finish(&operation, error);
@@ -12884,10 +12937,23 @@ int rinfs_xattr_copy(RinFS_Mount* source_mount, uint64_t source_ino,
             if (result != RINFS_OK) goto done;
         }
     }
+    result = rinfs_mount_prepare_write(destination_mount);
+    if (result != RINFS_OK) goto done;
     result = rinfs_inode_read_internal(source_mount, source_ino, &source);
     if (result != RINFS_OK) goto done;
     result = rinfs_inode_read_internal(destination_mount, destination_ino, &destination);
     if (result != RINFS_OK) goto done;
+    if (source.i_xattr_block != 0u && destination.i_xattr_block == 0u) {
+        uint64_t block_units =
+            destination_mount->sb.s_block_size / RINFS_SECTOR_SIZE;
+        /* Quota grace metadata can itself update the root xattr block, so
+         * treat this reservation as a possible mutation for generation
+         * invalidation even if a later copy step fails. */
+        mutation_started = 1;
+        result = rinfs_quota_reserve_inode_blocks_locked(
+            destination_mount, &destination, block_units);
+        if (result != RINFS_OK) goto done;
+    }
     if (source.i_xattr_block == 0u) {
         mutation_started = 1;
         result = rinfs_xattr_commit_block(
@@ -13030,6 +13096,12 @@ static int rinfs_posix_acl_inherit_default(
     if (!rinfs_posix_acl_wire_valid(default_acl, default_size, 1)) {
         result = RINFS_ERR_CORRUPT;
         goto inherit_done;
+    }
+    if (child_inode->i_xattr_block == 0u) {
+        uint64_t block_units = mount->sb.s_block_size / RINFS_SECTOR_SIZE;
+        result = rinfs_quota_reserve_inode_blocks_locked(
+            mount, child_inode, block_units);
+        if (result != RINFS_OK) goto inherit_done;
     }
     rinfs_memcpy(access_acl, default_acl, default_size);
     for (uint32_t index = 0u;
@@ -24319,24 +24391,49 @@ static int rinfs_quota_operation_lock(
     return RINFS_OK;
 }
 
+static int rinfs_quota_reserve_owners_locked(
+    RinFS_Mount* mount, uint32_t uid, uint32_t gid, uint32_t project_id,
+    uint64_t block_delta, uint64_t inode_delta);
+
 static int rinfs_quota_operation_check(
     RinFS_QuotaOperation* operation, uint32_t uid, uint32_t gid,
     uint32_t project_id, uint64_t block_delta, uint64_t inode_delta) {
-    int error;
     if (operation == NULL || operation->locked == 0u ||
         operation->mount == NULL)
         return RINFS_ERR_INVAL;
-    error = rinfs_quota_reserve_one(operation->mount, RINFS_QUOTA_UID, uid,
+    return rinfs_quota_reserve_owners_locked(
+        operation->mount, uid, gid, project_id, block_delta, inode_delta);
+}
+
+static int rinfs_quota_reserve_owners_locked(
+    RinFS_Mount* mount, uint32_t uid, uint32_t gid, uint32_t project_id,
+    uint64_t block_delta, uint64_t inode_delta) {
+    int error;
+    if (mount == NULL || !mount->mounted) return RINFS_ERR_INVAL;
+    error = rinfs_quota_reserve_one(mount, RINFS_QUOTA_UID, uid,
                                     block_delta, inode_delta);
     if (error == RINFS_OK)
         error = rinfs_quota_reserve_one(
-            operation->mount, RINFS_QUOTA_GID, gid, block_delta,
-            inode_delta);
+            mount, RINFS_QUOTA_GID, gid, block_delta, inode_delta);
     if (error == RINFS_OK)
         error = rinfs_quota_reserve_one(
-            operation->mount, RINFS_QUOTA_PROJECT, project_id,
-            block_delta, inode_delta);
+            mount, RINFS_QUOTA_PROJECT, project_id, block_delta,
+            inode_delta);
     return error;
+}
+
+/* Caller must already hold the volume gate. Xattr blocks are included in
+ * i_blocks, so first-block publication must reserve the owning IDs before the
+ * copy-on-write allocation becomes visible. */
+static int rinfs_quota_reserve_inode_blocks_locked(
+    RinFS_Mount* mount, const RinFS_Inode* inode,
+    uint64_t block_units) {
+    if (mount == NULL || inode == NULL || !mount->mounted)
+        return RINFS_ERR_INVAL;
+    if (block_units == 0u) return RINFS_OK;
+    return rinfs_quota_reserve_owners_locked(
+        mount, inode->i_uid, inode->i_gid,
+        rinfs_inode_project_id(mount, inode), block_units, 0u);
 }
 
 static int rinfs_quota_operation_end(RinFS_QuotaOperation* operation,
