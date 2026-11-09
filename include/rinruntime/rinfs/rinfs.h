@@ -797,9 +797,9 @@ struct RinFS_Mount {
     /* Shared-memory intents for interrupted bitmap allocation transactions. */
     void* shared_allocation_recovery_logs;
     volatile uint32_t block_allocation_lock;
-    /* Serializes quota usage snapshots, reservations, and the filesystem
-     * mutation that consumes them. The shared-owner token permits recovery
-     * when a process dies while holding the reservation gate. */
+    /* Retained for RinFS_Mount layout compatibility. Quota operations use a
+     * process-wide volume-keyed gate so independent mounts of this volume
+     * share the same usage snapshot and reservation boundary. */
     volatile uint32_t quota_operation_lock;
     RinFS_QuotaWarningNotifierV1 quota_warning_notifier;
     void* quota_warning_notifier_context;

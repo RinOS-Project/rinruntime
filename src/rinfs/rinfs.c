@@ -1954,6 +1954,194 @@ static void rinfs_spin_unlock(volatile uint32_t* lock) {
     rinfs_spin_preempt_leave();
 }
 
+/* Quota accounting scans the whole inode table before each reservation. Two
+ * independently mounted views of one volume therefore need one reservation
+ * gate; the per-mount lock cannot serialize their snapshots. Slots are leased
+ * only by active quota operations and may be reused after the final operation
+ * on a volume finishes. */
+#define RINFS_QUOTA_VOLUME_LOCK_CAPACITY 128u
+typedef struct RinFS_QuotaVolumeLock {
+    int dev_id;
+    uint64_t dev_offset;
+    uint32_t users;
+    volatile uint32_t lock_word;
+    RinFS_Mount* owner_mount;
+} RinFS_QuotaVolumeLock;
+
+static int rinfs_quota_volume_lock_release(
+    RinFS_Mount* mount, RinFS_QuotaVolumeLock* entry);
+
+static volatile uint32_t g_rinfs_quota_volume_registry_lock;
+static RinFS_QuotaVolumeLock
+    g_rinfs_quota_volume_locks[RINFS_QUOTA_VOLUME_LOCK_CAPACITY];
+
+static int rinfs_quota_volume_lock_acquire(
+    RinFS_Mount* mount, RinFS_QuotaVolumeLock** lock_out,
+    int* recovered_out, uint32_t* recovered_owner_out) {
+    RinFS_QuotaVolumeLock* entry = NULL;
+    int free_index = -1;
+    uint32_t token;
+    uint32_t spins = 0u;
+    int recovered = 0;
+    if (lock_out) *lock_out = NULL;
+    if (recovered_out) *recovered_out = 0;
+    if (recovered_owner_out) *recovered_owner_out = 0u;
+    if (!mount || !mount->mounted || !lock_out) return RINFS_ERR_INVAL;
+    rinfs_spin_lock(&g_rinfs_quota_volume_registry_lock);
+    for (uint32_t index = 0u;
+         index < RINFS_QUOTA_VOLUME_LOCK_CAPACITY; ++index) {
+        RinFS_QuotaVolumeLock* candidate =
+            &g_rinfs_quota_volume_locks[index];
+        if (candidate->users != 0u && candidate->dev_id == mount->dev_id &&
+            candidate->dev_offset == mount->dev_offset) {
+            entry = candidate;
+            break;
+        }
+        if (candidate->users == 0u && candidate->lock_word == 0u &&
+            free_index < 0)
+            free_index = (int)index;
+    }
+    if (entry) {
+        if (entry->users == UINT32_MAX) {
+            rinfs_spin_unlock(&g_rinfs_quota_volume_registry_lock);
+            return RINFS_ERR_OVERFLOW;
+        }
+        ++entry->users;
+    } else if (free_index >= 0) {
+        entry = &g_rinfs_quota_volume_locks[free_index];
+        entry->dev_id = mount->dev_id;
+        entry->dev_offset = mount->dev_offset;
+        entry->users = 1u;
+        entry->owner_mount = NULL;
+    }
+    rinfs_spin_unlock(&g_rinfs_quota_volume_registry_lock);
+    if (!entry) return RINFS_ERR_NOMEM;
+
+    token = rinfs_shared_lock_token(mount);
+    if (token == 0u) {
+        rinfs_spin_lock(&g_rinfs_quota_volume_registry_lock);
+        --entry->users;
+        rinfs_spin_unlock(&g_rinfs_quota_volume_registry_lock);
+        return RINFS_ERR_CORRUPT;
+    }
+    rinfs_spin_preempt_enter();
+    for (;;) {
+        uint32_t observed;
+        RinFS_Mount* owner;
+        rinfs_spin_lock(&g_rinfs_quota_volume_registry_lock);
+        observed = __atomic_load_n(&entry->lock_word, __ATOMIC_ACQUIRE);
+        if (observed == 0u) {
+            int refresh_error;
+            entry->owner_mount = mount;
+            __atomic_store_n(&entry->lock_word, token, __ATOMIC_RELEASE);
+            rinfs_spin_unlock(&g_rinfs_quota_volume_registry_lock);
+            *lock_out = entry;
+            /* A second RinFS_Mount has its own inode cache. Invalidate it
+             * after the volume gate is held so the usage census sees every
+             * completed mutation by earlier mount owners. */
+            refresh_error = rinfs_inode_cache_invalidate(mount, 0u);
+            if (refresh_error != RINFS_OK) {
+                int unlock_error =
+                    rinfs_quota_volume_lock_release(mount, entry);
+                *lock_out = NULL;
+                return unlock_error == RINFS_OK ? refresh_error
+                                                : unlock_error;
+            }
+            if (recovered_out) *recovered_out = recovered;
+            return RINFS_OK;
+        }
+        owner = entry->owner_mount;
+        if (owner == NULL) {
+            rinfs_spin_unlock(&g_rinfs_quota_volume_registry_lock);
+            rinfs_mount_force_readonly(mount);
+            rinfs_spin_preempt_leave();
+            rinfs_spin_lock(&g_rinfs_quota_volume_registry_lock);
+            --entry->users;
+            rinfs_spin_unlock(&g_rinfs_quota_volume_registry_lock);
+            return RINFS_ERR_CORRUPT;
+        }
+        if ((observed & RINFS_SHARED_LOCK_OWNER_TAG) == 0u &&
+            observed != 1u) {
+            rinfs_spin_unlock(&g_rinfs_quota_volume_registry_lock);
+            rinfs_mount_force_readonly(mount);
+            rinfs_spin_preempt_leave();
+            rinfs_spin_lock(&g_rinfs_quota_volume_registry_lock);
+            --entry->users;
+            rinfs_spin_unlock(&g_rinfs_quota_volume_registry_lock);
+            return RINFS_ERR_CORRUPT;
+        }
+        if ((observed & RINFS_SHARED_LOCK_OWNER_TAG) != 0u) {
+            int owner_dead = rinfs_shared_lock_owner_dead(owner, observed);
+            if (owner_dead < 0) {
+                rinfs_spin_unlock(&g_rinfs_quota_volume_registry_lock);
+                rinfs_mount_force_readonly(mount);
+                rinfs_spin_preempt_leave();
+                rinfs_spin_lock(&g_rinfs_quota_volume_registry_lock);
+                --entry->users;
+                rinfs_spin_unlock(&g_rinfs_quota_volume_registry_lock);
+                return RINFS_ERR_CORRUPT;
+            }
+            if (owner_dead != 0) {
+                int refresh_error;
+                /* The dead owner held one registry reference. Drop it while
+                 * transferring ownership so the slot can still be recycled
+                 * after all live waiters leave. */
+                if (entry->users > 1u) --entry->users;
+                entry->owner_mount = mount;
+                __atomic_store_n(&entry->lock_word, token,
+                                 __ATOMIC_RELEASE);
+                rinfs_spin_unlock(&g_rinfs_quota_volume_registry_lock);
+                recovered = 1;
+                if (recovered_owner_out) *recovered_owner_out = observed;
+                *lock_out = entry;
+                refresh_error = rinfs_inode_cache_invalidate(mount, 0u);
+                if (refresh_error != RINFS_OK) {
+                    int unlock_error =
+                        rinfs_quota_volume_lock_release(mount, entry);
+                    *lock_out = NULL;
+                    return unlock_error == RINFS_OK ? refresh_error
+                                                    : unlock_error;
+                }
+                if (recovered_out) *recovered_out = 1;
+                return RINFS_OK;
+            }
+        }
+        /* Token 1 belongs to a non-shared mount, which has no owner ledger to
+         * query. Keep waiting until its live operation releases the gate. */
+        rinfs_spin_unlock(&g_rinfs_quota_volume_registry_lock);
+        if (++spins == 4096u) {
+#if defined(RIN_FREESTANDING) && !defined(RIN_KERNEL)
+            platform_thread_yield();
+#endif
+            spins = 0u;
+        }
+        __asm__ volatile("pause");
+    }
+}
+
+static int rinfs_quota_volume_lock_release(
+    RinFS_Mount* mount, RinFS_QuotaVolumeLock* entry) {
+    uint32_t token;
+    int result = RINFS_OK;
+    if (!mount || !entry) result = RINFS_ERR_INVAL;
+    else {
+        token = rinfs_shared_lock_token(mount);
+        rinfs_spin_lock(&g_rinfs_quota_volume_registry_lock);
+        if (token == 0u || entry->owner_mount != mount ||
+            __atomic_load_n(&entry->lock_word, __ATOMIC_ACQUIRE) != token) {
+            rinfs_mount_force_readonly(mount);
+            result = RINFS_ERR_STALE;
+        } else {
+            entry->owner_mount = NULL;
+            __atomic_store_n(&entry->lock_word, 0u, __ATOMIC_RELEASE);
+        }
+        if (entry->users != 0u) --entry->users;
+        rinfs_spin_unlock(&g_rinfs_quota_volume_registry_lock);
+    }
+    rinfs_spin_preempt_leave();
+    return result;
+}
+
 static int rinfs_shared_allocation_recover_locked(RinFS_Mount* mount,
                                                    int inode_bitmap) {
     uint64_t free_count = 0u;
@@ -23202,6 +23390,7 @@ static void rinfs_quota_warning_notify(RinFS_Mount* mount, uint32_t type,
 
 int rinfs_quota_set(RinFS_Mount* mount, const RinFS_QuotaV1* quota) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_QuotaVolumeLock* quota_lock = NULL;
     RinFS_QuotaRecordV1 record;
     uint64_t now;
     uint64_t blocks_used = 0u;
@@ -23225,8 +23414,8 @@ int rinfs_quota_set(RinFS_Mount* mount, const RinFS_QuotaV1* quota) {
         return RINFS_ERR_INVAL;
     error = rinfs_mount_operation_scope_begin(mount, &operation);
     if (error != RINFS_OK) return error;
-    error = rinfs_shared_lock_acquire(mount, &mount->quota_operation_lock,
-                                      &lock_recovered, &lock_owner);
+    error = rinfs_quota_volume_lock_acquire(
+        mount, &quota_lock, &lock_recovered, &lock_owner);
     if (error != RINFS_OK) goto done;
     quota_locked = 1;
     if (quota->flags == 0u) {
@@ -23336,8 +23525,7 @@ int rinfs_quota_set(RinFS_Mount* mount, const RinFS_QuotaV1* quota) {
     }
 done:
     if (quota_locked) {
-        int unlock_error = rinfs_shared_lock_release(
-            mount, &mount->quota_operation_lock);
+        int unlock_error = rinfs_quota_volume_lock_release(mount, quota_lock);
         if (error == RINFS_OK) error = unlock_error;
     }
     (void)lock_recovered;
@@ -23348,6 +23536,7 @@ done:
 int rinfs_quota_query(RinFS_Mount* mount, uint32_t quota_type, uint32_t id,
                       RinFS_QuotaV1* quota_out) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_QuotaVolumeLock* quota_lock = NULL;
     RinFS_QuotaRecordV1 record;
     uint64_t now;
     int lock_recovered = 0;
@@ -23358,8 +23547,8 @@ int rinfs_quota_query(RinFS_Mount* mount, uint32_t quota_type, uint32_t id,
     if (mount == NULL || quota_out == NULL) return RINFS_ERR_INVAL;
     error = rinfs_mount_operation_scope_begin(mount, &operation);
     if (error != RINFS_OK) return error;
-    error = rinfs_shared_lock_acquire(mount, &mount->quota_operation_lock,
-                                      &lock_recovered, &lock_owner);
+    error = rinfs_quota_volume_lock_acquire(
+        mount, &quota_lock, &lock_recovered, &lock_owner);
     if (error != RINFS_OK) goto done;
     quota_locked = 1;
     error = rinfs_quota_record_load(mount, quota_type, id, &record, NULL,
@@ -23405,8 +23594,7 @@ int rinfs_quota_query(RinFS_Mount* mount, uint32_t quota_type, uint32_t id,
     }
 done:
     if (quota_locked) {
-        int unlock_error = rinfs_shared_lock_release(
-            mount, &mount->quota_operation_lock);
+        int unlock_error = rinfs_quota_volume_lock_release(mount, quota_lock);
         if (error == RINFS_OK) error = unlock_error;
     }
     (void)lock_recovered;
@@ -23418,6 +23606,7 @@ done:
 
 typedef struct {
     RinFS_Mount* mount;
+    RinFS_QuotaVolumeLock* volume_lock;
     uint32_t locked;
 } RinFS_QuotaOperation;
 
@@ -23569,8 +23758,8 @@ static int rinfs_quota_operation_lock(
     if (operation != NULL) rinfs_memset(operation, 0, sizeof(*operation));
     if (mount == NULL || !mount->mounted || operation == NULL)
         return RINFS_ERR_INVAL;
-    error = rinfs_shared_lock_acquire(mount, &mount->quota_operation_lock,
-                                      &recovered, &recovered_owner);
+    error = rinfs_quota_volume_lock_acquire(
+        mount, &operation->volume_lock, &recovered, &recovered_owner);
     if (error != RINFS_OK) return error;
     operation->mount = mount;
     operation->locked = 1u;
@@ -23604,8 +23793,8 @@ static int rinfs_quota_operation_end(RinFS_QuotaOperation* operation,
     int unlock_error = RINFS_OK;
     if (operation != NULL && operation->locked != 0u &&
         operation->mount != NULL) {
-        unlock_error = rinfs_shared_lock_release(
-            operation->mount, &operation->mount->quota_operation_lock);
+        unlock_error = rinfs_quota_volume_lock_release(
+            operation->mount, operation->volume_lock);
         operation->locked = 0u;
     }
     return unlock_error == RINFS_OK || operation_error != RINFS_OK
@@ -23798,6 +23987,7 @@ static int rinfs_quota_create_begin(
 int rinfs_inode_project_id_set(RinFS_Mount* mount, uint64_t ino,
                                uint32_t project_id) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_QuotaVolumeLock* quota_lock = NULL;
     RinFS_Inode inode;
     uint32_t old_project_id;
     int lock_recovered = 0;
@@ -23808,8 +23998,8 @@ int rinfs_inode_project_id_set(RinFS_Mount* mount, uint64_t ino,
         return RINFS_ERR_INVAL;
     error = rinfs_mount_operation_scope_begin(mount, &operation);
     if (error != RINFS_OK) return error;
-    error = rinfs_shared_lock_acquire(mount, &mount->quota_operation_lock,
-                                      &lock_recovered, &lock_owner);
+    error = rinfs_quota_volume_lock_acquire(
+        mount, &quota_lock, &lock_recovered, &lock_owner);
     if (error != RINFS_OK) goto done;
     quota_locked = 1;
     error = rinfs_mount_prepare_write(mount);
@@ -23834,8 +24024,7 @@ int rinfs_inode_project_id_set(RinFS_Mount* mount, uint64_t ino,
     error = rinfs_inode_write(mount, ino, &inode);
 done:
     if (quota_locked) {
-        int unlock_error = rinfs_shared_lock_release(
-            mount, &mount->quota_operation_lock);
+        int unlock_error = rinfs_quota_volume_lock_release(mount, quota_lock);
         if (error == RINFS_OK) error = unlock_error;
     }
     (void)lock_recovered;
