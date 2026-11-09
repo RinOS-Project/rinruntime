@@ -8196,14 +8196,20 @@ static int rinfs_page_cache_writeback_step_unscoped(
 int rinfs_page_cache_writeback_step(RinFS_Mount* mount, uint32_t max_entries,
                                     uint32_t* written_out) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
     int error;
     if (written_out) *written_out = 0u;
     if (!mount || !mount->mounted || max_entries == 0u)
         return RINFS_ERR_INVAL;
     error = rinfs_mount_operation_scope_begin(mount, &operation);
     if (error != RINFS_OK) return error;
+    error = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (error != RINFS_OK)
+        return rinfs_mount_operation_scope_finish(&operation, error);
     error = rinfs_page_cache_writeback_step_unscoped(
         mount, max_entries, written_out);
+    error = (int)rinfs_volume_operation_scope_finish_mutation(
+        &volume_operation, error);
     return rinfs_mount_operation_scope_finish(&operation, error);
 }
 
