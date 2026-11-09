@@ -26563,12 +26563,19 @@ int rinfs_open_ino(RinFS_Mount* mount, uint64_t ino, int flags,
 int rinfs_open_ino_cached(RinFS_Mount* mount, uint64_t ino, int flags,
                           RinFS_File* file) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
     int error;
     if (!mount || !mount->mounted || !file) return RINFS_ERR_INVAL;
     rinfs_memset(file, 0, sizeof(*file));
     error = rinfs_mount_operation_scope_begin(mount, &operation);
     if (error != RINFS_OK) return error;
+    error = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (error != RINFS_OK)
+        return rinfs_open_file_scope_finish_cached(
+            &operation, error, file);
     error = rinfs_open_ino_unscoped(mount, ino, flags, file, 1);
+    error = (int)rinfs_volume_operation_scope_finish(
+        &volume_operation, error);
     return rinfs_open_file_scope_finish_cached(&operation, error, file);
 }
 
