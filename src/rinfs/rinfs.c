@@ -12261,6 +12261,7 @@ int rinfs_inode_set_mode(RinFS_Mount* mount, uint64_t ino,
                          uint32_t mode) {
     static const char access_name[] = "system.posix_acl_access";
     RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
     RinFS_ContentLeaseNode* inode_lease = NULL;
     RinFS_Inode observed;
     RinFS_Inode current;
@@ -12274,6 +12275,8 @@ int rinfs_inode_set_mode(RinFS_Mount* mount, uint64_t ino,
         return RINFS_ERR_INVAL;
     result = rinfs_mount_operation_scope_begin(mount, &operation);
     if (result != RINFS_OK) return result;
+    result = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (result != RINFS_OK) goto done;
     result = rinfs_inode_read_internal(mount, ino, &observed);
     if (result != RINFS_OK) goto done;
     observed_generation = observed.i_generation;
@@ -12326,6 +12329,8 @@ done:
             mount, ino, observed_generation, lease_generation, 1);
         if (release_error != RINFS_OK) result = release_error;
     }
+    result = (int)rinfs_volume_operation_scope_finish_mutation(
+        &volume_operation, result);
     {
         int scope_error = rinfs_mount_operation_scope_end(&operation);
         return scope_error == RINFS_OK ? result : scope_error;
@@ -13438,6 +13443,7 @@ static int rinfs_inode_set_times_internal(
     const RinFS_InodeTimestamp* write,
     int exact_precision, RinFS_Inode* committed_inode) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
     RinFS_Inode candidate;
     int result;
     if (committed_inode)
@@ -13461,6 +13467,8 @@ static int rinfs_inode_set_times_internal(
     }
     result = rinfs_mount_operation_scope_begin(mount, &operation);
     if (result != RINFS_OK) return result;
+    result = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (result != RINFS_OK) goto done;
     if (!mount->mounted) {
         result = RINFS_ERR_INVAL;
         goto done;
@@ -13506,6 +13514,8 @@ static int rinfs_inode_set_times_internal(
     result = rinfs_inode_write_internal(mount, ino, &candidate);
     if (result == RINFS_OK) *committed_inode = candidate;
 done:
+    result = (int)rinfs_volume_operation_scope_finish_mutation(
+        &volume_operation, result);
     {
         int release_error = rinfs_mount_operation_scope_end(&operation);
         if (release_error != RINFS_OK) result = release_error;
