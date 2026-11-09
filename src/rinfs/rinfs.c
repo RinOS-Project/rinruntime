@@ -37729,21 +37729,6 @@ int rinfs_closedir_with_disposition(RinFS_Dir* dir, int* consumed_out,
     return rinfs_mount_operation_scope_finish(&operation, error);
 }
 
-/* Gate direct mount APIs for their complete call, not only at their first
- * block/cache access. A restore claim uses the same content lock and waits
- * for these scopes to drain before it may replace inode or namespace state. */
-#define RINFS_MOUNT_SCOPE_WRAPPER(name, unscoped, parameters, arguments) \
-    int name parameters {                                                   \
-        RinFS_MountOperationScope operation = {0};                         \
-        int error;                                                          \
-        if (!mount || !mount->mounted)                                       \
-            return unscoped arguments;                                     \
-        error = rinfs_mount_operation_scope_begin(mount, &operation);      \
-        if (error != RINFS_OK) return error;                               \
-        error = unscoped arguments;                                         \
-        return rinfs_mount_operation_scope_finish(&operation, error);      \
-    }
-
 #define RINFS_VOLUME_MUTATION_SCOPE_WRAPPER(name, unscoped, parameters, \
                                              arguments)                     \
     int name parameters {                                                   \
@@ -38334,6 +38319,5 @@ int rinfs_readlink(RinFS_Mount* mount, uint64_t ino, char* buf,
     return error;
 }
 
-#undef RINFS_MOUNT_SCOPE_WRAPPER
 #undef RINFS_VOLUME_MUTATION_SCOPE_WRAPPER
 #undef RINFS_MOUNT_SCOPED_INTERNAL_WRAPPER
