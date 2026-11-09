@@ -912,7 +912,7 @@ static uint32_t retransmission_mrc(uint32_t kind) {
 }
 
 static uint64_t randomized_rt(RinDhcpv6ClientV1* client, uint64_t base_ms,
-                              int first_solicit_rt, uint32_t kind,
+                              uint32_t kind,
                               uint32_t transaction_id,
                               uint32_t sequence) {
     uint32_t random_state = random_event_seed(client, transaction_id,
@@ -920,11 +920,7 @@ static uint64_t randomized_rt(RinDhcpv6ClientV1* client, uint64_t base_ms,
                                                UINT32_C(0x52540000) ^ kind);
     int32_t signed_factor;
     uint64_t magnitude;
-    if (first_solicit_rt) {
-        signed_factor = (int32_t)(random_bounded(&random_state, 1000u) + 1u);
-    } else {
-        signed_factor = (int32_t)random_bounded(&random_state, 2001u) - 1000;
-    }
+    signed_factor = (int32_t)random_bounded(&random_state, 2001u) - 1000;
     magnitude = (base_ms * (uint32_t)(signed_factor < 0
                     ? -signed_factor : signed_factor)) / UINT64_C(10000);
     return signed_factor < 0 ? base_ms - magnitude : base_ms + magnitude;
@@ -935,9 +931,7 @@ static void schedule_initial_retry(RinDhcpv6ClientV1* client,
                                    uint32_t sequence, uint64_t now_ms,
                                    uint64_t phase_end) {
     uint64_t retry_ms = randomized_rt(
-        client, retransmission_irt_ms(kind),
-        kind == RIN_DHCPV6_TRANSMIT_SOLICIT,
-        kind, transaction_id, sequence);
+        client, retransmission_irt_ms(kind), kind, transaction_id, sequence);
     client->transaction_started_ms = now_ms;
     client->next_transmit_ms = earlier_deadline(now_ms + retry_ms, phase_end);
     client->retry_ms = retry_ms;
@@ -953,8 +947,7 @@ static void schedule_later_retry(RinDhcpv6ClientV1* client, uint32_t kind,
         ? mrt_ms : client->retry_ms * UINT64_C(2);
     uint64_t retry_ms;
     if (base_ms > mrt_ms) base_ms = mrt_ms;
-    retry_ms = randomized_rt(client, base_ms, 0, kind,
-                             transaction_id, sequence);
+    retry_ms = randomized_rt(client, base_ms, kind, transaction_id, sequence);
     client->next_transmit_ms = earlier_deadline(now_ms + retry_ms, phase_end);
     client->retry_ms = retry_ms;
 }
