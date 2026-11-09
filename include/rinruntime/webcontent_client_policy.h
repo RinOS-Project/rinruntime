@@ -1731,12 +1731,11 @@ static inline int rin_webcontent_client_clipboard_owner_request_valid(
         request->format_count == 0u ||
         request->format_count > RIN_WEBCONTENT_CLIPBOARD_OWNER_MAX_FORMATS ||
         request->format_index != 0u || request->chunk_size != 0u ||
-        request->generation != 0u || request->offset != 0u ||
-        request->format_count >
-            (SIZE_MAX - sizeof(*request)) /
-                sizeof(RinWebContentClipboardOwnerFormatV1))
+        request->generation != 0u || request->offset != 0u)
         return 0;
 
+    /* format_count is capped at 16 above, so this fixed-size array cannot
+     * overflow size_t on either supported target. */
     expected_size = sizeof(*request) +
         (size_t)request->format_count *
             sizeof(RinWebContentClipboardOwnerFormatV1);
