@@ -23632,6 +23632,10 @@ int rinfs_quota_set(RinFS_Mount* mount, const RinFS_QuotaV1* quota) {
     }
 done:
     if (quota_locked) {
+        int generation_error = rinfs_quota_volume_generation_advance(
+            mount, quota_lock);
+        if (error == RINFS_OK && generation_error != RINFS_OK)
+            error = generation_error;
         int unlock_error = rinfs_quota_volume_lock_release(mount, quota_lock);
         if (error == RINFS_OK) error = unlock_error;
     }
@@ -24138,6 +24142,10 @@ int rinfs_inode_project_id_set(RinFS_Mount* mount, uint64_t ino,
     error = rinfs_inode_write(mount, ino, &inode);
 done:
     if (quota_locked) {
+        int generation_error = rinfs_quota_volume_generation_advance(
+            mount, quota_lock);
+        if (error == RINFS_OK && generation_error != RINFS_OK)
+            error = generation_error;
         int unlock_error = rinfs_quota_volume_lock_release(mount, quota_lock);
         if (error == RINFS_OK) error = unlock_error;
     }
