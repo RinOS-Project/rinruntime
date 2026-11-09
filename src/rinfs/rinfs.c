@@ -1876,6 +1876,7 @@ static int rinfs_inode_write_unscoped(RinFS_Mount* mount, uint64_t ino,
                                       const RinFS_Inode* inode);
 static int rinfs_inode_write_internal(RinFS_Mount* mount, uint64_t ino,
                                       const RinFS_Inode* inode);
+static int rinfs_sync_internal(RinFS_Mount* mount);
 static int rinfs_inode_alloc_unscoped(RinFS_Mount* mount, uint64_t* ino);
 static int rinfs_inode_alloc_internal(RinFS_Mount* mount, uint64_t* ino);
 static int rinfs_inode_free_unscoped(RinFS_Mount* mount, uint64_t ino);
@@ -14134,7 +14135,7 @@ static int rinfs_journal_begin_rmdir(RinFS_Mount* mount,
 }
 
 static int rinfs_journal_finish(RinFS_Mount* mount) {
-    int err = rinfs_sync(mount);
+    int err = rinfs_sync_internal(mount);
     if (err == RINFS_OK) err = rinfs_journal_clear(mount);
     if (err != RINFS_OK && mount)
         rinfs_mount_recovery_fence(
@@ -24565,7 +24566,7 @@ static int rinfs_set_volume_name_unscoped(RinFS_Mount* mount,
         mount->sb.s_volume_name[index] = 0;
     for (index = 0u; index < name_length; ++index)
         mount->sb.s_volume_name[index] = name[index];
-    error = rinfs_sync(mount);
+    error = rinfs_sync_internal(mount);
     if (error != RINFS_OK) {
         for (index = 0u; index < sizeof(previous); ++index)
             mount->sb.s_volume_name[index] = previous[index];
@@ -26460,8 +26461,7 @@ int rinfs_fsync(RinFS_File* file) {
      * committed a newer size/block map and content generation. */
     result = rinfs_sync(file->mount);
     if (result == RINFS_OK)
-        result = rinfs_inode_read_internal(file->mount, file->inode_num,
-                                  &file->inode);
+    result = rinfs_inode_read(file->mount, file->inode_num, &file->inode);
     release_result = rinfs_close_ref_end_operation(&operation);
     return release_result == RINFS_OK ? result : release_result;
 }
@@ -26469,6 +26469,7 @@ int rinfs_fsync(RinFS_File* file) {
 int rinfs_sync_file_range(RinFS_File* file, uint64_t offset,
                           uint64_t length, uint32_t flags) {
     RinFS_CloseReferenceOperationLease operation;
+    RinFS_VolumeOperationScope volume_operation = {0};
     RinFS_ContentLeaseNode* content_lease = NULL;
     RinFS_Inode inode;
     uint64_t content_lease_token = 0u;
@@ -26484,6 +26485,9 @@ int rinfs_sync_file_range(RinFS_File* file, uint64_t offset,
         return RINFS_ERR_OVERFLOW;
     result = rinfs_file_operation_begin(file, &operation);
     if (result != RINFS_OK) return result;
+    result = rinfs_volume_operation_scope_begin(
+        file->mount, &volume_operation);
+    if (result != RINFS_OK) goto sync_file_range_finish;
     if (file->inode_num == 0u || file->inode.i_generation == 0u) {
         result = RINFS_ERR_STALE;
         goto sync_file_range_finish;
@@ -26544,6 +26548,10 @@ sync_file_range_release_content:
         content_lease_token, 0);
     if (content_release_result != RINFS_OK) result = content_release_result;
 sync_file_range_finish:
+    result = (int)((flags & RINFS_SYNC_FILE_RANGE_WRITE) != 0u
+        ? rinfs_volume_operation_scope_finish_mutation(
+            &volume_operation, result)
+        : rinfs_volume_operation_scope_finish(&volume_operation, result));
     operation_release_result = rinfs_close_ref_end_operation(&operation);
     return operation_release_result == RINFS_OK
         ? result : operation_release_result;
@@ -26857,7 +26865,7 @@ static int64_t rinfs_read_unleased(
                 file->position = position;
             }
             if (atime_err == RINFS_OK && require_sync) {
-                atime_err = rinfs_sync(mount);
+                atime_err = rinfs_sync_internal(mount);
             }
             if (atime_err != RINFS_OK && require_sync) {
                 file->position = initial_position;
@@ -29239,7 +29247,7 @@ static int64_t rinfs_write_core(RinFS_File* file, const void* buf,
     if (inode_err == RINFS_OK && write_error == RINFS_OK &&
         (((mount->mount_flags & RINFS_MNT_SYNC) != 0) ||
          ((file->inode.i_flags & RINFS_IFLG_SYNC) != 0))) {
-        inode_err = rinfs_sync(mount);
+        inode_err = rinfs_sync_internal(mount);
     }
 
     rinfs_keep_first_error(&content_unlock_error, rinfs_content_mutation_end(&mutation));
@@ -30138,7 +30146,7 @@ static int rinfs_fallocate_internal(
     if (operation_error != RINFS_OK) goto rollback;
     if (((file->mount->mount_flags & RINFS_MNT_SYNC) != 0u) ||
         ((working.i_flags & RINFS_IFLG_SYNC) != 0u)) {
-        operation_error = rinfs_sync(file->mount);
+        operation_error = rinfs_sync_internal(file->mount);
         if (operation_error != RINFS_OK) goto rollback;
     }
     file->inode = mutation.inode;
@@ -30406,7 +30414,7 @@ static int rinfs_fallocate_shift_internal(
     if (operation_error != RINFS_OK) goto rollback;
     if (((file->mount->mount_flags & RINFS_MNT_SYNC) != 0u) ||
         ((updated.i_flags & RINFS_IFLG_SYNC) != 0u)) {
-        operation_error = rinfs_sync(file->mount);
+        operation_error = rinfs_sync_internal(file->mount);
         if (operation_error != RINFS_OK) goto rollback;
     }
     file->inode = mutation.inode;
@@ -33121,7 +33129,7 @@ static int rinfs_rename_impl(RinFS_Mount* mount, uint64_t old_dir,
         if (err == RINFS_OK)
             err = rinfs_inode_write_internal(mount, new_existing_ino,
                                     &new_existing_inode);
-        if (err == RINFS_OK) err = rinfs_sync(mount);
+        if (err == RINFS_OK) err = rinfs_sync_internal(mount);
         if (err != RINFS_OK) {
             rinfs_mount_recovery_fence(
                 mount, RINFS_READONLY_RECOVERY_NAMESPACE_JOURNAL, err);
@@ -33179,7 +33187,7 @@ static int rinfs_rename_impl(RinFS_Mount* mount, uint64_t old_dir,
     }
 
     /* The destination must reach stable storage before the source can vanish. */
-    err = rinfs_sync(mount);
+    err = rinfs_sync_internal(mount);
     if (err != RINFS_OK) {
         if ((mount->sb.s_compat_features &
              RINFS_FEATURE_COMPAT_RENAME_JOURNAL) != 0u)
@@ -34638,7 +34646,7 @@ static int rinfs_restore_cache_sync_for_recovery(RinFS_Mount* mount) {
     int error = RINFS_OK;
     for (uint32_t attempt = 0u;
          attempt < RINFS_RESTORE_RECOVERY_ATTEMPTS; ++attempt) {
-        error = rinfs_sync(mount);
+        error = rinfs_sync_internal(mount);
         if (error != RINFS_ERR_IO && error != RINFS_ERR_NOMEM)
             return error;
     }
@@ -35551,7 +35559,7 @@ static int rinfs_restore_record_store(RinFS_Mount* mount,
     rinfs_memcpy(mount->sb.s_padding, record, sizeof(*record));
     mount->sb.s_incompat_features |=
         RINFS_FEATURE_INCOMPAT_RESTORE_PENDING;
-    error = rinfs_sync(mount);
+    error = rinfs_sync_internal(mount);
     if (error != RINFS_OK)
         rinfs_mount_recovery_fence(
             mount, RINFS_READONLY_RECOVERY_RESTORE_REPLAY, error);
@@ -35572,7 +35580,7 @@ static int rinfs_restore_record_clear(RinFS_Mount* mount) {
     rinfs_memset(mount->sb.s_padding, 0, sizeof(RinFS_RestoreRecord));
     mount->sb.s_incompat_features &=
         ~RINFS_FEATURE_INCOMPAT_RESTORE_PENDING;
-    error = rinfs_sync(mount);
+    error = rinfs_sync_internal(mount);
     if (error != RINFS_OK) {
         /* Keep the last checksummed phase available for an explicit retry.
          * The clear may have reached storage even when sync reported an
@@ -35787,7 +35795,7 @@ static int rinfs_restore_file_sync_close(RinFS_File* file) {
     error = rinfs_fsync(file);
     close_error = rinfs_close(file);
     if (error == RINFS_OK) error = close_error;
-    if (error == RINFS_OK) error = rinfs_sync(mount);
+    if (error == RINFS_OK) error = rinfs_sync_internal(mount);
     return error;
 }
 
@@ -35869,7 +35877,7 @@ static int rinfs_restore_apply_metadata(
     inode.i_ctime = (uint64_t)change_time_seconds;
     error = rinfs_inode_write_internal(mount, inode_number, &inode);
     if (error != RINFS_OK) return error;
-    return rinfs_sync(mount);
+    return rinfs_sync_internal(mount);
 }
 
 static int rinfs_restore_apply_metadata_log(RinFS_Mount* mount,
@@ -35906,7 +35914,7 @@ static int rinfs_restore_apply_metadata_log(RinFS_Mount* mount,
         int close_error = rinfs_close(&file);
         if (error == RINFS_OK) error = close_error;
     }
-    if (error == RINFS_OK) error = rinfs_sync(mount);
+    if (error == RINFS_OK) error = rinfs_sync_internal(mount);
     return error;
 }
 
@@ -35946,7 +35954,7 @@ static int rinfs_restore_move_children(RinFS_Mount* mount,
             if (error >= 0 && close_error != RINFS_OK) error = close_error;
         }
         if (error < 0) return error;
-        if (!found) return rinfs_sync(mount);
+        if (!found) return rinfs_sync_internal(mount);
         error = rinfs_rename_no_replace(mount, source_inode, name,
                                         destination_inode, name);
         if (error != RINFS_OK) return error;
@@ -36058,7 +36066,7 @@ static int rinfs_restore_transaction_remove_dir(RinFS_Mount* mount,
     record->old_inode = 0u;
     record->map_inode = 0u;
     record->metadata_inode = 0u;
-    return rinfs_sync(mount);
+    return rinfs_sync_internal(mount);
 }
 
 static void rinfs_restore_internal_destroy(
@@ -36193,7 +36201,7 @@ static int rinfs_restore_commit_record(RinFS_Mount* mount,
             rinfs_debug("[RinFS] Restore recovery: apply inode metadata failed\n");
             return error;
         }
-        error = rinfs_sync(mount);
+        error = rinfs_sync_internal(mount);
         if (error != RINFS_OK) {
             rinfs_debug("[RinFS] Restore recovery: sync installed tree failed\n");
             return error;
@@ -36571,7 +36579,7 @@ int rinfs_restore_transaction_begin(RinFS_Mount* mount,
             transaction, handle_token);
         return release_error == RINFS_OK ? error : release_error;
     }
-    error = rinfs_sync(mount);
+    error = rinfs_sync_internal(mount);
     if (error != RINFS_OK) goto preflight_failed;
     error = rinfs_restore_page_cache_quiesce(mount, 0);
     if (error != RINFS_OK) {
@@ -37788,13 +37796,16 @@ int rinfs_repair_full(RinFS_Mount* mount, uint32_t flags,
         rinfs_memset(report, 0, sizeof(*report));
     return error;
 }
-RINFS_MOUNT_SCOPE_WRAPPER(
+RINFS_VOLUME_MUTATION_SCOPE_WRAPPER(
     rinfs_resize, rinfs_resize_unscoped,
     (RinFS_Mount* mount, uint64_t target_blocks),
     (mount, target_blocks))
-RINFS_MOUNT_SCOPE_WRAPPER(
+RINFS_VOLUME_MUTATION_SCOPE_WRAPPER(
     rinfs_sync, rinfs_sync_unscoped, (RinFS_Mount* mount), (mount))
-RINFS_MOUNT_SCOPE_WRAPPER(
+RINFS_MOUNT_SCOPED_INTERNAL_WRAPPER(
+    rinfs_sync_internal, rinfs_sync_unscoped,
+    (RinFS_Mount* mount), (mount))
+RINFS_VOLUME_MUTATION_SCOPE_WRAPPER(
     rinfs_set_volume_name, rinfs_set_volume_name_unscoped,
     (RinFS_Mount* mount, const char* name, uint32_t name_length),
     (mount, name, name_length))
