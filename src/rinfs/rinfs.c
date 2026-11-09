@@ -24436,6 +24436,50 @@ static int rinfs_quota_reserve_inode_blocks_locked(
         rinfs_inode_project_id(mount, inode), block_units, 0u);
 }
 
+static int rinfs_quota_reserve_inode_dimension_locked(
+    RinFS_Mount* mount, uint32_t quota_type, uint32_t old_id,
+    uint32_t new_id, uint64_t old_blocks, uint64_t new_blocks) {
+    uint64_t block_delta = 0u;
+    uint64_t inode_delta = 0u;
+    if (old_id != new_id) {
+        block_delta = new_blocks;
+        inode_delta = 1u;
+    } else if (new_blocks > old_blocks) {
+        block_delta = new_blocks - old_blocks;
+    }
+    if (block_delta == 0u && inode_delta == 0u) return RINFS_OK;
+    return rinfs_quota_reserve_one(
+        mount, quota_type, new_id, block_delta, inode_delta);
+}
+
+/* Public raw inode writes carry enough identity and i_blocks information to
+ * enforce the quota deltas even though the lower-level allocator API does
+ * not know which inode will eventually own an allocated block. */
+static int rinfs_quota_inode_write_reserve_locked(
+    RinFS_Mount* mount, const RinFS_Inode* current,
+    const RinFS_Inode* candidate) {
+    uint32_t current_project;
+    uint32_t candidate_project;
+    int error;
+    if (mount == NULL || current == NULL || candidate == NULL ||
+        !mount->mounted)
+        return RINFS_ERR_INVAL;
+    current_project = rinfs_inode_project_id(mount, current);
+    candidate_project = rinfs_inode_project_id(mount, candidate);
+    error = rinfs_quota_reserve_inode_dimension_locked(
+        mount, RINFS_QUOTA_UID, current->i_uid, candidate->i_uid,
+        current->i_blocks, candidate->i_blocks);
+    if (error == RINFS_OK)
+        error = rinfs_quota_reserve_inode_dimension_locked(
+            mount, RINFS_QUOTA_GID, current->i_gid, candidate->i_gid,
+            current->i_blocks, candidate->i_blocks);
+    if (error == RINFS_OK)
+        error = rinfs_quota_reserve_inode_dimension_locked(
+            mount, RINFS_QUOTA_PROJECT, current_project, candidate_project,
+            current->i_blocks, candidate->i_blocks);
+    return error;
+}
+
 static int rinfs_quota_operation_end(RinFS_QuotaOperation* operation,
                                      int operation_error) {
     int unlock_error = RINFS_OK;
@@ -38238,10 +38282,35 @@ int rinfs_operation_owner_token_get(RinFS_Mount* mount,
     return 1;
 }
 
-RINFS_VOLUME_MUTATION_SCOPE_WRAPPER(
-    rinfs_inode_write, rinfs_inode_write_unscoped,
-    (RinFS_Mount* mount, uint64_t ino, const RinFS_Inode* inode),
-    (mount, ino, inode))
+int rinfs_inode_write(RinFS_Mount* mount, uint64_t ino,
+                      const RinFS_Inode* inode) {
+    RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
+    RinFS_Inode current;
+    RinFS_Inode candidate;
+    int error;
+    if (inode == NULL) return RINFS_ERR_INVAL;
+    if (!mount || !mount->mounted)
+        return rinfs_inode_write_unscoped(mount, ino, inode);
+    candidate = *inode;
+    error = rinfs_mount_operation_scope_begin(mount, &operation);
+    if (error != RINFS_OK) return error;
+    error = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (error != RINFS_OK)
+        return rinfs_mount_operation_scope_finish(&operation, error);
+    error = rinfs_restore_operation_gate_check(mount);
+    if (error == RINFS_OK) error = rinfs_mount_prepare_write(mount);
+    if (error == RINFS_OK)
+        error = rinfs_inode_read_unscoped(mount, ino, &current);
+    if (error == RINFS_OK)
+        error = rinfs_quota_inode_write_reserve_locked(
+            mount, &current, &candidate);
+    if (error == RINFS_OK)
+        error = rinfs_inode_write_unscoped(mount, ino, &candidate);
+    error = (int)rinfs_volume_operation_scope_finish_mutation(
+        &volume_operation, error);
+    return rinfs_mount_operation_scope_finish(&operation, error);
+}
 int rinfs_inode_alloc(RinFS_Mount* mount, uint64_t* ino) {
     RinFS_MountOperationScope operation = {0};
     RinFS_VolumeOperationScope volume_operation = {0};
