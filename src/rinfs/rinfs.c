@@ -34,6 +34,7 @@ static void rinfs_exec_mount_lifecycle_end(RinFS_Mount* mount,
 #define RINFS_FORK_HOOK_CAPACITY 8u
 typedef struct RinFS_RestoreInternalScope {
     uint32_t active;
+    uint32_t recovery_scope;
     RinFS_Mount* mount;
     uint64_t process_id;
     struct RinFS_RestoreInternalScope* previous;
@@ -67,9 +68,13 @@ static void rinfs_restore_internal_scope_leave(
     RinFS_RestoreInternalScope* scope);
 #if !defined(RIN_KERNEL)
 static int rinfs_restore_internal_scope_allows(const RinFS_Mount* mount);
+static int rinfs_restore_internal_recovery_scope_allows(
+    const RinFS_Mount* mount);
 #endif
 static uint64_t rinfs_restore_current_process_id(void);
 static int rinfs_restore_operation_gate_check(RinFS_Mount* mount);
+static int rinfs_restore_internal_recovery_scope_enter(
+    RinFS_Mount* mount, RinFS_RestoreInternalScope* scope);
 static int rinfs_inode_read_cached_unscoped(
     RinFS_Mount* mount, uint64_t ino, RinFS_Inode* inode);
 static int rinfs_mount_operation_scope_begin(
@@ -1998,12 +2003,70 @@ typedef struct RinFS_QuotaVolumeLock {
     uint64_t cache_generation;
     uint32_t users;
     uint32_t initialized;
+    uint32_t restore_barrier_active;
+    uint32_t restore_recovery_active;
+    RinFS_Mount* restore_owner_mount;
+    uint64_t restore_owner_mount_epoch;
+    uint64_t restore_owner_process_id;
     volatile uint32_t lock_word;
     RinFS_Mount* owner_mount;
 } RinFS_QuotaVolumeLock;
 
 static int rinfs_quota_volume_lock_release(
     RinFS_Mount* mount, RinFS_QuotaVolumeLock* entry);
+
+static int rinfs_quota_volume_restore_state_valid(
+    const RinFS_QuotaVolumeLock* entry) {
+    if (!entry || entry->restore_barrier_active > 1u ||
+        entry->restore_recovery_active > 1u)
+        return 0;
+    if (entry->restore_barrier_active == 0u)
+        return entry->restore_recovery_active == 0u &&
+               entry->restore_owner_mount == NULL &&
+               entry->restore_owner_mount_epoch == 0u &&
+               entry->restore_owner_process_id == 0u;
+    return entry->restore_owner_mount != NULL &&
+           entry->restore_owner_mount_epoch != 0u &&
+           entry->restore_owner_process_id != 0u && entry->users != 0u;
+}
+
+static int rinfs_quota_volume_restore_admit_locked(
+    const RinFS_QuotaVolumeLock* entry, const RinFS_Mount* mount,
+    int transaction_scope_allowed, int recovery_scope_allowed,
+    uint64_t process_id) {
+    if (!entry || !mount) return 0;
+    if (!rinfs_quota_volume_restore_state_valid(entry)) return -1;
+    if (entry->restore_barrier_active == 0u) return 1;
+#if !defined(RIN_KERNEL)
+    if (process_id != 0u &&
+        entry->restore_owner_mount == mount &&
+        entry->restore_owner_mount_epoch == mount->mount_epoch &&
+        entry->restore_owner_process_id == process_id &&
+        entry->restore_recovery_active == 0u &&
+        transaction_scope_allowed)
+        return 1;
+    if (process_id != 0u && recovery_scope_allowed &&
+        ((entry->restore_recovery_active == 0u) ||
+         (entry->restore_owner_mount == mount &&
+          entry->restore_owner_mount_epoch == mount->mount_epoch &&
+          entry->restore_owner_process_id == process_id)))
+        return 1;
+#else
+    (void)transaction_scope_allowed;
+    (void)recovery_scope_allowed;
+    (void)process_id;
+#endif
+    return 0;
+}
+
+static int rinfs_restore_volume_barrier_begin(RinFS_Mount* mount);
+static int rinfs_restore_volume_barrier_clear(RinFS_Mount* mount);
+static int rinfs_restore_volume_barrier_transaction_admit(
+    RinFS_Mount* mount);
+static int rinfs_restore_volume_barrier_recovery_begin(
+    RinFS_Mount* mount);
+static int rinfs_restore_volume_barrier_recovery_finish(
+    RinFS_Mount* mount, int recovery_succeeded);
 
 static volatile uint32_t g_rinfs_quota_volume_registry_lock;
 /* Zero is reserved for mounts that have not observed a volume yet. This
@@ -2054,10 +2117,21 @@ static int rinfs_quota_volume_lock_acquire(
     uint32_t token;
     uint32_t spins = 0u;
     int recovered = 0;
+#if !defined(RIN_KERNEL)
+    int transaction_scope_allowed = 0;
+    int recovery_scope_allowed = 0;
+    uint64_t process_id = 0u;
+#endif
     if (lock_out) *lock_out = NULL;
     if (recovered_out) *recovered_out = 0;
     if (recovered_owner_out) *recovered_owner_out = 0u;
     if (!mount || !mount->mounted || !lock_out) return RINFS_ERR_INVAL;
+#if !defined(RIN_KERNEL)
+    transaction_scope_allowed = rinfs_restore_internal_scope_allows(mount);
+    recovery_scope_allowed =
+        rinfs_restore_internal_recovery_scope_allows(mount);
+    process_id = rinfs_restore_current_process_id();
+#endif
     rinfs_spin_lock(&g_rinfs_quota_volume_registry_lock);
     for (uint32_t index = 0u;
          index < RINFS_QUOTA_VOLUME_LOCK_CAPACITY; ++index) {
@@ -2071,6 +2145,11 @@ static int rinfs_quota_volume_lock_acquire(
         }
         if ((candidate->initialized == 0u || candidate->users == 0u) &&
             candidate->lock_word == 0u &&
+            candidate->restore_barrier_active == 0u &&
+            candidate->restore_recovery_active == 0u &&
+            candidate->restore_owner_mount == NULL &&
+            candidate->restore_owner_mount_epoch == 0u &&
+            candidate->restore_owner_process_id == 0u &&
             free_index < 0)
             free_index = (int)index;
     }
@@ -2093,6 +2172,11 @@ static int rinfs_quota_volume_lock_acquire(
         entry->cache_generation = generation;
         entry->users = 1u;
         entry->initialized = 1u;
+        entry->restore_barrier_active = 0u;
+        entry->restore_recovery_active = 0u;
+        entry->restore_owner_mount = NULL;
+        entry->restore_owner_mount_epoch = 0u;
+        entry->restore_owner_process_id = 0u;
         entry->owner_mount = NULL;
     }
     rinfs_spin_unlock(&g_rinfs_quota_volume_registry_lock);
@@ -2110,6 +2194,36 @@ static int rinfs_quota_volume_lock_acquire(
         uint32_t observed;
         RinFS_Mount* owner;
         rinfs_spin_lock(&g_rinfs_quota_volume_registry_lock);
+        /* Recheck on every gate wait iteration. A restore can publish its
+         * barrier after this caller registered but before it acquires the
+         * volume lock. */
+        {
+            int restore_admit = rinfs_quota_volume_restore_admit_locked(
+                entry, mount,
+#if !defined(RIN_KERNEL)
+                transaction_scope_allowed, recovery_scope_allowed,
+                process_id
+#else
+                0, 0, 0u
+#endif
+                );
+            if (restore_admit <= 0) {
+                if (entry->users == 0u) {
+                    rinfs_spin_unlock(&g_rinfs_quota_volume_registry_lock);
+                    rinfs_mount_force_readonly(mount);
+                    rinfs_spin_preempt_leave();
+                    return RINFS_ERR_CORRUPT;
+                }
+                --entry->users;
+                rinfs_spin_unlock(&g_rinfs_quota_volume_registry_lock);
+                rinfs_spin_preempt_leave();
+                if (restore_admit < 0) {
+                    rinfs_mount_force_readonly(mount);
+                    return RINFS_ERR_CORRUPT;
+                }
+                return RINFS_ERR_BUSY;
+            }
+        }
         observed = __atomic_load_n(&entry->lock_word, __ATOMIC_ACQUIRE);
         if (observed == 0u) {
             int refresh_error;
@@ -2293,6 +2407,150 @@ static int64_t rinfs_volume_operation_scope_finish_mutation(
     if (operation_result == RINFS_OK && generation_error != RINFS_OK)
         operation_result = generation_error;
     return rinfs_volume_operation_scope_finish(scope, operation_result);
+}
+
+static int rinfs_restore_volume_barrier_begin(RinFS_Mount* mount) {
+#if defined(RIN_KERNEL)
+    (void)mount;
+    return RINFS_OK;
+#else
+    RinFS_VolumeOperationScope operation = {0};
+    RinFS_QuotaVolumeLock* entry;
+    uint64_t process_id;
+    int error;
+    int unlock_error;
+    if (!mount || mount->mount_epoch == 0u) return RINFS_ERR_INVAL;
+    process_id = rinfs_restore_current_process_id();
+    if (process_id == 0u) return RINFS_ERR_BUSY;
+    error = rinfs_volume_operation_scope_begin(mount, &operation);
+    if (error != RINFS_OK) return error;
+    entry = operation.lock;
+    rinfs_spin_lock(&g_rinfs_quota_volume_registry_lock);
+    if (entry->owner_mount != mount ||
+        __atomic_load_n(&entry->lock_word, __ATOMIC_ACQUIRE) !=
+            rinfs_shared_lock_token(mount)) {
+        error = RINFS_ERR_STALE;
+    } else if (!rinfs_quota_volume_restore_state_valid(entry)) {
+        error = RINFS_ERR_CORRUPT;
+    } else if (entry->restore_barrier_active != 0u) {
+        error = RINFS_ERR_BUSY;
+    } else if (entry->users == UINT32_MAX) {
+        error = RINFS_ERR_OVERFLOW;
+    } else {
+        /* The extra user reference pins this volume identity while the
+         * durable restore marker is authoritative between API calls. */
+        ++entry->users;
+        entry->restore_owner_mount = mount;
+        entry->restore_owner_mount_epoch = mount->mount_epoch;
+        entry->restore_owner_process_id = process_id;
+        entry->restore_recovery_active = 0u;
+        __atomic_store_n(&entry->restore_barrier_active, 1u,
+                         __ATOMIC_RELEASE);
+        error = RINFS_OK;
+    }
+    rinfs_spin_unlock(&g_rinfs_quota_volume_registry_lock);
+    unlock_error = (int)rinfs_volume_operation_scope_finish(&operation,
+                                                             RINFS_OK);
+    if (error == RINFS_OK) error = unlock_error;
+    if (error == RINFS_ERR_CORRUPT) rinfs_mount_force_readonly(mount);
+    return error;
+#endif
+}
+
+static int rinfs_restore_volume_barrier_clear(RinFS_Mount* mount) {
+#if defined(RIN_KERNEL)
+    (void)mount;
+    return RINFS_OK;
+#else
+    RinFS_VolumeOperationScope operation = {0};
+    RinFS_QuotaVolumeLock* entry = NULL;
+    uint64_t process_id;
+    int error = RINFS_ERR_STALE;
+    int clear_barrier = 0;
+    int unlock_error;
+    if (!mount || mount->mount_epoch == 0u) return RINFS_ERR_INVAL;
+    process_id = rinfs_restore_current_process_id();
+    if (process_id == 0u) return RINFS_ERR_BUSY;
+    error = rinfs_volume_operation_scope_begin(mount, &operation);
+    if (error != RINFS_OK) return error;
+    rinfs_spin_lock(&g_rinfs_quota_volume_registry_lock);
+    for (uint32_t index = 0u;
+         index < RINFS_QUOTA_VOLUME_LOCK_CAPACITY; ++index) {
+        RinFS_QuotaVolumeLock* candidate =
+            &g_rinfs_quota_volume_locks[index];
+        if (candidate->initialized != 0u &&
+            candidate->dev_id == mount->dev_id &&
+            candidate->dev_offset == mount->dev_offset) {
+            entry = candidate;
+            break;
+        }
+    }
+    if (entry && !rinfs_quota_volume_restore_state_valid(entry)) {
+        error = RINFS_ERR_CORRUPT;
+    } else if (entry && entry->restore_barrier_active == 1u &&
+        entry->owner_mount == mount &&
+        __atomic_load_n(&entry->lock_word, __ATOMIC_ACQUIRE) ==
+            rinfs_shared_lock_token(mount) &&
+        entry->restore_owner_mount == mount &&
+        entry->restore_owner_mount_epoch == mount->mount_epoch &&
+        entry->restore_owner_process_id == process_id &&
+        entry->users > 1u) {
+        clear_barrier = 1;
+        error = RINFS_OK;
+    } else if (entry && entry->restore_barrier_active == 0u) {
+        error = RINFS_OK;
+    } else if (entry && entry->restore_barrier_active != 1u) {
+        error = RINFS_ERR_CORRUPT;
+    } else if (entry && entry->restore_owner_mount == mount &&
+               entry->restore_owner_mount_epoch == mount->mount_epoch &&
+               entry->restore_owner_process_id == process_id &&
+               entry->users <= 1u) {
+        error = RINFS_ERR_CORRUPT;
+    } else if (entry && entry->restore_owner_mount == mount &&
+               entry->restore_owner_mount_epoch == mount->mount_epoch &&
+               entry->restore_owner_process_id == process_id &&
+               __atomic_load_n(&entry->lock_word, __ATOMIC_ACQUIRE) != 0u) {
+        error = RINFS_ERR_BUSY;
+    }
+    rinfs_spin_unlock(&g_rinfs_quota_volume_registry_lock);
+    if (clear_barrier && error == RINFS_OK) {
+        /* Publish the final cache generation while the volume gate is still
+         * held; aliases cannot resume until after they can observe it. */
+        error = rinfs_inode_cache_invalidate(mount, 0u);
+        if (error == RINFS_OK)
+            error = rinfs_quota_volume_generation_advance(
+                mount, operation.lock);
+        if (error == RINFS_OK) {
+            rinfs_spin_lock(&g_rinfs_quota_volume_registry_lock);
+            if (!rinfs_quota_volume_restore_state_valid(entry) ||
+                entry->restore_barrier_active != 1u ||
+                entry->restore_owner_mount != mount ||
+                entry->restore_owner_mount_epoch != mount->mount_epoch ||
+                entry->restore_owner_process_id != process_id ||
+                entry->owner_mount != mount ||
+                __atomic_load_n(&entry->lock_word, __ATOMIC_ACQUIRE) !=
+                    rinfs_shared_lock_token(mount) ||
+                entry->users <= 1u) {
+                error = RINFS_ERR_CORRUPT;
+            } else {
+                entry->restore_recovery_active = 0u;
+                entry->restore_owner_mount = NULL;
+                entry->restore_owner_mount_epoch = 0u;
+                entry->restore_owner_process_id = 0u;
+                __atomic_store_n(&entry->restore_barrier_active, 0u,
+                                 __ATOMIC_RELEASE);
+                --entry->users;
+                error = RINFS_OK;
+            }
+            rinfs_spin_unlock(&g_rinfs_quota_volume_registry_lock);
+        }
+    }
+    unlock_error = (int)rinfs_volume_operation_scope_finish(&operation,
+                                                             RINFS_OK);
+    if (error == RINFS_OK) error = unlock_error;
+    if (error != RINFS_OK) rinfs_mount_force_readonly(mount);
+    return error;
+#endif
 }
 
 static int rinfs_shared_allocation_recover_locked(RinFS_Mount* mount,
@@ -3085,7 +3343,8 @@ static int rinfs_restore_internal_scope_enter(
     if (!mount) return RINFS_ERR_INVAL;
     for (current = g_rinfs_restore_internal_scope_top;
          current && nested < 64u; current = current->previous, ++nested) {
-        if (current->active != 1u || !current->mount ||
+        if (current->active != 1u || current->recovery_scope > 1u ||
+            !current->mount ||
             current->process_id == 0u)
             return RINFS_ERR_CORRUPT;
     }
@@ -3095,10 +3354,22 @@ static int rinfs_restore_internal_scope_enter(
     scope->mount = mount;
     scope->process_id = process_id;
     scope->previous = g_rinfs_restore_internal_scope_top;
+    scope->recovery_scope = 0u;
     scope->active = 1u;
     g_rinfs_restore_internal_scope_top = scope;
     return RINFS_OK;
 #endif
+}
+
+static int rinfs_restore_internal_recovery_scope_enter(
+    RinFS_Mount* mount, RinFS_RestoreInternalScope* scope) {
+    int error = rinfs_restore_internal_scope_enter(mount, scope);
+#if !defined(RIN_KERNEL)
+    if (error == RINFS_OK) scope->recovery_scope = 1u;
+#else
+    (void)mount;
+#endif
+    return error;
 }
 
 static void rinfs_restore_internal_scope_leave(
@@ -3121,6 +3392,7 @@ static void rinfs_restore_internal_scope_leave(
     }
 #endif
     scope->active = 0u;
+    scope->recovery_scope = 0u;
     scope->mount = NULL;
     scope->process_id = 0u;
     scope->previous = NULL;
@@ -3150,12 +3422,36 @@ static int rinfs_restore_internal_scope_allows(const RinFS_Mount* mount) {
      * closed. Internal scopes are lexical and should never approach this. */
     for (scope = g_rinfs_restore_internal_scope_top;
          scope && visited < 64u; scope = scope->previous, ++visited) {
+        if (scope->active != 1u || scope->recovery_scope > 1u ||
+            !scope->mount || scope->process_id == 0u)
+            return 0;
         if (scope->active == 1u && scope->mount == mount &&
             scope->process_id == process_id)
             allowed = 1;
     }
     /* Do not accept an otherwise matching scope if the chain is cyclic or
      * exceeds the supported nesting bound. */
+    return scope == NULL && allowed;
+}
+
+static int rinfs_restore_internal_recovery_scope_allows(
+    const RinFS_Mount* mount) {
+    RinFS_RestoreInternalScope* scope;
+    uint64_t process_id;
+    uint32_t visited = 0u;
+    int allowed = 0;
+    if (!mount) return 0;
+    process_id = rinfs_restore_current_process_id();
+    if (process_id == 0u) return 0;
+    for (scope = g_rinfs_restore_internal_scope_top;
+         scope && visited < 64u; scope = scope->previous, ++visited) {
+        if (scope->active != 1u || scope->recovery_scope > 1u ||
+            !scope->mount || scope->process_id == 0u)
+            return 0;
+        if (scope->active == 1u && scope->recovery_scope == 1u &&
+            scope->mount == mount && scope->process_id == process_id)
+            allowed = 1;
+    }
     return scope == NULL && allowed;
 }
 #endif
@@ -35199,6 +35495,165 @@ static int rinfs_restore_transaction_registry_audit_locked(void) {
     return 1;
 }
 
+static int rinfs_restore_volume_barrier_transaction_admit(
+    RinFS_Mount* mount) {
+#if defined(RIN_KERNEL)
+    (void)mount;
+    return RINFS_OK;
+#else
+    RinFS_QuotaVolumeLock* entry = NULL;
+    uint64_t process_id;
+    int error = RINFS_ERR_BUSY;
+    if (!mount || mount->mount_epoch == 0u) return RINFS_ERR_INVAL;
+    process_id = rinfs_restore_current_process_id();
+    if (process_id == 0u) return RINFS_ERR_BUSY;
+    rinfs_spin_lock(&g_rinfs_quota_volume_registry_lock);
+    for (uint32_t index = 0u;
+         index < RINFS_QUOTA_VOLUME_LOCK_CAPACITY; ++index) {
+        RinFS_QuotaVolumeLock* candidate =
+            &g_rinfs_quota_volume_locks[index];
+        if (candidate->initialized != 0u &&
+            candidate->dev_id == mount->dev_id &&
+            candidate->dev_offset == mount->dev_offset) {
+            entry = candidate;
+            break;
+        }
+    }
+    if (entry && !rinfs_quota_volume_restore_state_valid(entry))
+        error = RINFS_ERR_CORRUPT;
+    else if (entry && entry->restore_barrier_active == 1u &&
+        entry->restore_recovery_active == 0u &&
+        entry->restore_owner_mount == mount &&
+        entry->restore_owner_mount_epoch == mount->mount_epoch &&
+        entry->restore_owner_process_id == process_id)
+        error = RINFS_OK;
+    else if (entry && (entry->restore_barrier_active > 1u ||
+                       entry->restore_recovery_active > 1u))
+        error = RINFS_ERR_CORRUPT;
+    rinfs_spin_unlock(&g_rinfs_quota_volume_registry_lock);
+    if (error == RINFS_ERR_CORRUPT) rinfs_mount_force_readonly(mount);
+    return error;
+#endif
+}
+
+static int rinfs_restore_volume_barrier_recovery_begin(
+    RinFS_Mount* mount) {
+#if defined(RIN_KERNEL)
+    (void)mount;
+    return RINFS_OK;
+#else
+    RinFS_VolumeOperationScope volume_operation = {0};
+    RinFS_QuotaVolumeLock* entry = NULL;
+    uint64_t process_id;
+    int error;
+    int unlock_error;
+    if (!mount || mount->mount_epoch == 0u) return RINFS_ERR_INVAL;
+    if (!rinfs_restore_internal_recovery_scope_allows(mount))
+        return RINFS_ERR_BUSY;
+    process_id = rinfs_restore_current_process_id();
+    if (process_id == 0u) return RINFS_ERR_BUSY;
+    error = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (error != RINFS_OK) return error;
+
+    /* Restore transaction admission and recovery election share this lock.
+     * A forgotten transaction has no handle record, while a live/failed
+     * transaction must be explicitly retired before replay can take over. */
+    rinfs_spin_lock(&g_rinfs_restore_transaction_lock);
+    if (!rinfs_restore_transaction_registry_audit_locked()) {
+        error = RINFS_ERR_CORRUPT;
+    } else {
+        error = RINFS_OK;
+        for (uint32_t index = 0u;
+             index < RINFS_MAX_RESTORE_TRANSACTION_HANDLES; ++index) {
+            RinFS_RestoreTransactionHandleRecord* record =
+                &g_rinfs_restore_transaction_handles[index];
+            if (record->state != 0u && record->mount &&
+                record->mount->dev_id == mount->dev_id &&
+                record->mount->dev_offset == mount->dev_offset) {
+                error = RINFS_ERR_PENDING;
+                break;
+            }
+        }
+    }
+    if (error == RINFS_OK) {
+        entry = volume_operation.lock;
+        rinfs_spin_lock(&g_rinfs_quota_volume_registry_lock);
+        if (entry->owner_mount != mount ||
+            __atomic_load_n(&entry->lock_word, __ATOMIC_ACQUIRE) !=
+                rinfs_shared_lock_token(mount)) {
+            error = RINFS_ERR_STALE;
+        } else if (!rinfs_quota_volume_restore_state_valid(entry)) {
+            error = RINFS_ERR_CORRUPT;
+        } else if (entry->restore_recovery_active != 0u) {
+            error = RINFS_ERR_PENDING;
+        } else if (entry->restore_barrier_active == 0u &&
+                   entry->users == UINT32_MAX) {
+            error = RINFS_ERR_OVERFLOW;
+        } else {
+            if (entry->restore_barrier_active == 0u) ++entry->users;
+            entry->restore_owner_mount = mount;
+            entry->restore_owner_mount_epoch = mount->mount_epoch;
+            entry->restore_owner_process_id = process_id;
+            entry->restore_recovery_active = 1u;
+            __atomic_store_n(&entry->restore_barrier_active, 1u,
+                             __ATOMIC_RELEASE);
+            error = RINFS_OK;
+        }
+        rinfs_spin_unlock(&g_rinfs_quota_volume_registry_lock);
+    }
+    rinfs_spin_unlock(&g_rinfs_restore_transaction_lock);
+    unlock_error = (int)rinfs_volume_operation_scope_finish(
+        &volume_operation, RINFS_OK);
+    if (error == RINFS_OK) error = unlock_error;
+    if (error == RINFS_ERR_CORRUPT) rinfs_mount_force_readonly(mount);
+    return error;
+#endif
+}
+
+static int rinfs_restore_volume_barrier_recovery_finish(
+    RinFS_Mount* mount, int recovery_succeeded) {
+#if defined(RIN_KERNEL)
+    (void)mount;
+    (void)recovery_succeeded;
+    return RINFS_OK;
+#else
+    RinFS_QuotaVolumeLock* entry = NULL;
+    uint64_t process_id;
+    int error = RINFS_ERR_STALE;
+    if (!mount || mount->mount_epoch == 0u ||
+        (recovery_succeeded != 0 && recovery_succeeded != 1))
+        return RINFS_ERR_INVAL;
+    process_id = rinfs_restore_current_process_id();
+    if (process_id == 0u) return RINFS_ERR_BUSY;
+    if (recovery_succeeded) return rinfs_restore_volume_barrier_clear(mount);
+    rinfs_spin_lock(&g_rinfs_quota_volume_registry_lock);
+    for (uint32_t index = 0u;
+         index < RINFS_QUOTA_VOLUME_LOCK_CAPACITY; ++index) {
+        RinFS_QuotaVolumeLock* candidate =
+            &g_rinfs_quota_volume_locks[index];
+        if (candidate->initialized != 0u &&
+            candidate->dev_id == mount->dev_id &&
+            candidate->dev_offset == mount->dev_offset) {
+            entry = candidate;
+            break;
+        }
+    }
+    if (entry && !rinfs_quota_volume_restore_state_valid(entry))
+        error = RINFS_ERR_CORRUPT;
+    else if (entry && entry->restore_barrier_active == 1u &&
+        entry->restore_recovery_active == 1u &&
+        entry->restore_owner_mount == mount &&
+        entry->restore_owner_mount_epoch == mount->mount_epoch &&
+        entry->restore_owner_process_id == process_id) {
+        entry->restore_recovery_active = 0u;
+        error = RINFS_OK;
+    }
+    rinfs_spin_unlock(&g_rinfs_quota_volume_registry_lock);
+    if (error == RINFS_ERR_CORRUPT) rinfs_mount_force_readonly(mount);
+    return error;
+#endif
+}
+
 static int rinfs_restore_mount_has_live_content(RinFS_Mount* mount) {
     RinFS_ContentLeaseNode* node;
     uint64_t visited = 0u;
@@ -35804,6 +36259,16 @@ static int rinfs_restore_transaction_operation_begin(
         gate->transaction_references == 0u) {
         rinfs_spin_unlock(&g_rinfs_restore_transaction_lock);
         return RINFS_ERR_CORRUPT;
+    }
+    {
+        int barrier_error =
+            rinfs_restore_volume_barrier_transaction_admit(record->mount);
+        if (barrier_error != RINFS_OK) {
+            rinfs_spin_unlock(&g_rinfs_restore_transaction_lock);
+            if (barrier_error == RINFS_ERR_CORRUPT)
+                rinfs_mount_force_readonly(record->mount);
+            return barrier_error;
+        }
     }
     record->operation_active = 1u;
     operation->slot = (uint32_t)(record -
@@ -36973,6 +37438,15 @@ int rinfs_restore_transaction_commit(
     int release_error;
     if (error != RINFS_OK) return error;
     error = rinfs_restore_transaction_commit_core(internal);
+    if (error == RINFS_OK) {
+        int barrier_error =
+            rinfs_restore_volume_barrier_clear(internal->mount);
+        if (barrier_error != RINFS_OK) {
+            release_error = rinfs_restore_transaction_operation_end(
+                &operation, 0);
+            return release_error == RINFS_OK ? barrier_error : release_error;
+        }
+    }
     release_error = rinfs_restore_transaction_operation_end(
         &operation, error == RINFS_OK);
     return release_error == RINFS_OK ? error : release_error;
@@ -37002,6 +37476,15 @@ int rinfs_restore_transaction_abort(
     int release_error;
     if (error != RINFS_OK) return error;
     error = rinfs_restore_transaction_abort_core(internal);
+    if (error == RINFS_OK) {
+        int barrier_error =
+            rinfs_restore_volume_barrier_clear(internal->mount);
+        if (barrier_error != RINFS_OK) {
+            release_error = rinfs_restore_transaction_operation_end(
+                &operation, 0);
+            return release_error == RINFS_OK ? barrier_error : release_error;
+        }
+    }
     release_error = rinfs_restore_transaction_operation_end(
         &operation, error == RINFS_OK);
     return release_error == RINFS_OK ? error : release_error;
@@ -37140,6 +37623,7 @@ int rinfs_restore_transaction_mount_recover(RinFS_Mount* mount) {
     RinFS_RestoreInternalScope internal_scope = {0u};
     int error;
     int release_error;
+    int barrier_error;
     if (!mount || !mount->mounted) return RINFS_ERR_INVAL;
     /* A normal read-only mount needs no restore owner gate when the durable
      * marker is absent. Read the checksummed superblock record first; a
@@ -37151,32 +37635,45 @@ int rinfs_restore_transaction_mount_recover(RinFS_Mount* mount) {
         if (error != RINFS_OK) return error;
         return record_present ? RINFS_ERR_ROFS : RINFS_OK;
     }
+    mount_epoch = mount->mount_epoch;
+    if (mount_epoch == 0u) return RINFS_ERR_STALE;
+    error = rinfs_restore_internal_recovery_scope_enter(
+        mount, &internal_scope);
+    if (error != RINFS_OK) return error;
+    error = rinfs_restore_volume_barrier_recovery_begin(mount);
+    if (error != RINFS_OK) {
+        rinfs_restore_internal_scope_leave(&internal_scope);
+        return error;
+    }
     /* The first shared mount performs recovery before publishing its owner
      * row. Its provisional VFS range lease excludes another mount of these
      * sectors until shared_mount_ready is published. */
     if (mount->shared_mapping_base && mount->shared_mount_ready == 0u) {
-        error = rinfs_restore_internal_scope_enter(mount, &internal_scope);
-        if (error != RINFS_OK) return error;
         error = rinfs_restore_transaction_mount_recover_retry(mount);
+        barrier_error = rinfs_restore_volume_barrier_recovery_finish(
+            mount, error == RINFS_OK);
         rinfs_restore_internal_scope_leave(&internal_scope);
-        return error;
+        return barrier_error == RINFS_OK ? error : barrier_error;
     }
-    mount_epoch = mount->mount_epoch;
-    if (mount_epoch == 0u) return RINFS_ERR_STALE;
     error = rinfs_restore_mount_recovery_begin(mount, mount_epoch);
-    if (error != RINFS_OK) return error;
-    error = rinfs_restore_internal_scope_enter(mount, &internal_scope);
     if (error != RINFS_OK) {
-        int release_error = rinfs_restore_mount_recovery_end(
-            mount, mount_epoch);
-        return release_error == RINFS_OK ? error : release_error;
+        barrier_error = rinfs_restore_volume_barrier_recovery_finish(
+            mount, 0);
+        rinfs_restore_internal_scope_leave(&internal_scope);
+        return barrier_error == RINFS_OK ? error : barrier_error;
     }
     error = rinfs_restore_transaction_mount_recover_retry(mount);
     release_error = rinfs_restore_mount_recovery_end(mount, mount_epoch);
+    barrier_error = rinfs_restore_volume_barrier_recovery_finish(
+        mount, error == RINFS_OK && release_error == RINFS_OK);
     rinfs_restore_internal_scope_leave(&internal_scope);
     if (release_error != RINFS_OK) {
         rinfs_mount_force_readonly(mount);
         return release_error;
+    }
+    if (barrier_error != RINFS_OK) {
+        rinfs_mount_force_readonly(mount);
+        return barrier_error;
     }
     return error;
 }
@@ -37191,6 +37688,7 @@ int rinfs_restore_transaction_begin(RinFS_Mount* mount,
     uint64_t existing = 0u;
     uint32_t handle_token = 0u;
     int present = 0;
+    int clear_volume_barrier_on_failure = 0;
     int error;
     if (!mount || !mount->mounted || mount->mount_epoch == 0u ||
         !transaction || !staging_root_inode_out)
@@ -37204,10 +37702,18 @@ int rinfs_restore_transaction_begin(RinFS_Mount* mount,
     error = rinfs_restore_transaction_reserve(
         mount, mount->mount_epoch, transaction, &handle_token);
     if (error != RINFS_OK) return error;
+    error = rinfs_restore_volume_barrier_begin(mount);
+    if (error != RINFS_OK) {
+        int release_error = rinfs_restore_transaction_reservation_abort(
+            transaction, handle_token);
+        return release_error == RINFS_OK ? error : release_error;
+    }
     error = rinfs_restore_internal_scope_enter(mount, &internal_scope);
     if (error != RINFS_OK) {
         int release_error = rinfs_restore_transaction_reservation_abort(
             transaction, handle_token);
+        /* Keep the volume fenced: scope setup failed before the durable
+         * marker could be inspected, so a prior recovery marker is possible. */
         return release_error == RINFS_OK ? error : release_error;
     }
     error = rinfs_sync_internal(mount);
@@ -37219,6 +37725,10 @@ int rinfs_restore_transaction_begin(RinFS_Mount* mount,
     }
     error = rinfs_restore_record_load(mount, &record, &present);
     if (error != RINFS_OK) goto preflight_failed;
+    clear_volume_barrier_on_failure =
+        present == 0 &&
+        (mount->sb.s_incompat_features &
+         RINFS_FEATURE_INCOMPAT_RESTORE_PENDING) == 0u;
     if (present || (mount->sb.s_incompat_features &
                     RINFS_FEATURE_INCOMPAT_RESTORE_PENDING) != 0u) {
         error = RINFS_ERR_PENDING;
@@ -37295,6 +37805,13 @@ preflight_failed:
             return release_error;
         }
     }
+    if (clear_volume_barrier_on_failure) {
+        int barrier_error = rinfs_restore_volume_barrier_clear(mount);
+        if (barrier_error != RINFS_OK) {
+            rinfs_restore_internal_scope_leave(&internal_scope);
+            return barrier_error;
+        }
+    }
     rinfs_restore_internal_scope_leave(&internal_scope);
     return error;
 
@@ -37310,6 +37827,8 @@ failed:
         if (cleanup_error != RINFS_OK) {
             rinfs_mount_force_readonly(mount);
             error = cleanup_error;
+        } else {
+            clear_volume_barrier_on_failure = 1;
         }
     }
     rinfs_memset(internal, 0, sizeof(*internal));
@@ -37320,6 +37839,13 @@ failed:
         if (release_error != RINFS_OK) {
             rinfs_restore_internal_scope_leave(&internal_scope);
             return release_error;
+        }
+    }
+    if (clear_volume_barrier_on_failure) {
+        int barrier_error = rinfs_restore_volume_barrier_clear(mount);
+        if (barrier_error != RINFS_OK) {
+            rinfs_restore_internal_scope_leave(&internal_scope);
+            return barrier_error;
         }
     }
     rinfs_restore_internal_scope_leave(&internal_scope);
