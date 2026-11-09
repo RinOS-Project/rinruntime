@@ -12454,8 +12454,9 @@ done:
     }
 }
 
-int rinfs_xattr_list(RinFS_Mount* mount, uint64_t ino, char* output,
-                     uint32_t output_capacity, uint32_t* output_length_out) {
+static int rinfs_xattr_list_internal(
+    RinFS_Mount* mount, uint64_t ino, char* output,
+    uint32_t output_capacity, uint32_t* output_length_out) {
     RinFS_MountOperationScope operation = {0};
     RinFS_ContentLeaseNode* inode_lease = NULL;
     RinFS_Inode inode;
@@ -12540,6 +12541,35 @@ done:
         }
         return result;
     }
+}
+
+int rinfs_xattr_list(RinFS_Mount* mount, uint64_t ino, char* output,
+                     uint32_t output_capacity, uint32_t* output_length_out) {
+    RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
+    int result;
+    rinfs_xattr_output_clear(output, output_capacity);
+    if (output_length_out != NULL) *output_length_out = 0u;
+    if (mount == NULL || !mount->mounted) return RINFS_ERR_INVAL;
+    result = rinfs_mount_operation_scope_begin(mount, &operation);
+    if (result != RINFS_OK) return result;
+    result = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (result != RINFS_OK) {
+        result = rinfs_mount_operation_scope_finish(&operation, result);
+        rinfs_xattr_output_clear(output, output_capacity);
+        if (output_length_out != NULL) *output_length_out = 0u;
+        return result;
+    }
+    result = rinfs_xattr_list_internal(
+        mount, ino, output, output_capacity, output_length_out);
+    result = (int)rinfs_volume_operation_scope_finish(
+        &volume_operation, result);
+    result = rinfs_mount_operation_scope_finish(&operation, result);
+    if (result != RINFS_OK && result != RINFS_ERR_NOSPC) {
+        rinfs_xattr_output_clear(output, output_capacity);
+        if (output_length_out != NULL) *output_length_out = 0u;
+    }
+    return result;
 }
 
 int rinfs_xattr_get(RinFS_Mount* mount, uint64_t ino, const char* name,
@@ -23215,8 +23245,9 @@ static int rinfs_quota_table_load(RinFS_Mount* mount,
             error = RINFS_ERR_NOMEM;
             goto legacy_done;
         }
-        error = rinfs_xattr_list(mount, RINFS_INODE_ROOT, (char*)names,
-                                 block_size, &names_length);
+        error = rinfs_xattr_list_internal(
+            mount, RINFS_INODE_ROOT, (char*)names, block_size,
+            &names_length);
         if (error == RINFS_ERR_NOENT) error = RINFS_OK;
         if (error != RINFS_OK) goto legacy_done;
         for (uint32_t name_offset = 0u; name_offset < names_length;) {
