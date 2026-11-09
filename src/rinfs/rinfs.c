@@ -27331,10 +27331,10 @@ int64_t rinfs_tell(RinFS_File* file) {
 /* Stat (get file info) */
 static int rinfs_stat_unscoped(RinFS_Mount* mount, const char* path,
                                RinFS_Inode* inode) {
-    uint64_t ino;
+    uint64_t ino = 0u;
     int gate_error = rinfs_restore_operation_gate_check(mount);
     if (gate_error != RINFS_OK) return gate_error;
-    return rinfs_path_lookup(mount, path, &ino, inode);
+    return rinfs_path_lookup_unscoped(mount, path, &ino, inode);
 }
 
 /* ═══════════════════════════════════════════════════════════════
@@ -38234,6 +38234,7 @@ int rinfs_path_lookup_resolved(
 
 int rinfs_stat(RinFS_Mount* mount, const char* path, RinFS_Inode* inode) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
     int error;
     if (inode) rinfs_memset(inode, 0, sizeof(*inode));
     if (!mount || !mount->mounted) {
@@ -38244,7 +38245,15 @@ int rinfs_stat(RinFS_Mount* mount, const char* path, RinFS_Inode* inode) {
     }
     error = rinfs_mount_operation_scope_begin(mount, &operation);
     if (error != RINFS_OK) return error;
+    error = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (error != RINFS_OK) {
+        error = (int)rinfs_mount_operation_scope_finish(&operation, error);
+        if (inode) rinfs_memset(inode, 0, sizeof(*inode));
+        return error;
+    }
     error = rinfs_stat_unscoped(mount, path, inode);
+    error = (int)rinfs_volume_operation_scope_finish(
+        &volume_operation, error);
     error = rinfs_mount_operation_scope_finish(&operation, error);
     if (error != RINFS_OK && inode)
         rinfs_memset(inode, 0, sizeof(*inode));
