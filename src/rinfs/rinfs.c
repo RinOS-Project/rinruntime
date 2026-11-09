@@ -10669,6 +10669,69 @@ static int rinfs_content_pin_retain(RinFS_Mount* mount, uint64_t ino,
     return rinfs_content_unlock_status((result), content_unlock_error);
 }
 
+/* The volume operation gate is held by callers. The exact owner ledgers are
+ * module-wide, so a second mount of the same volume can keep the inode alive
+ * after this mount's local content lease has no open references. */
+static int rinfs_volume_inode_has_live_owners(
+    RinFS_Mount* mount, uint64_t ino, uint32_t inode_generation,
+    int* has_live_owners_out) {
+    int found = 0;
+    if (has_live_owners_out) *has_live_owners_out = 0;
+    if (!mount || ino == 0u || inode_generation == 0u ||
+        !has_live_owners_out)
+        return RINFS_ERR_INVAL;
+
+    rinfs_spin_lock(&g_rinfs_close_reference_lock);
+    if (!rinfs_close_ref_audit_locked()) {
+        rinfs_spin_unlock(&g_rinfs_close_reference_lock);
+        return RINFS_ERR_CORRUPT;
+    }
+    for (uint32_t index = 0u; index < RINFS_MAX_CLOSE_REFERENCES; ++index) {
+        const RinFS_CloseReferenceRecord* record =
+            &g_rinfs_close_references[index];
+        if (record->in_use == 1u &&
+            record->state == RINFS_CLOSE_REF_ACTIVE &&
+            record->mount != NULL &&
+            record->mount->dev_id == mount->dev_id &&
+            record->mount->dev_offset == mount->dev_offset &&
+            record->inode_num == ino &&
+            record->inode_generation == inode_generation) {
+            found = 1;
+            break;
+        }
+    }
+    rinfs_spin_unlock(&g_rinfs_close_reference_lock);
+    if (found) {
+        *has_live_owners_out = 1;
+        return RINFS_OK;
+    }
+
+    rinfs_spin_lock(&g_rinfs_mmap_source_lock);
+    if (!rinfs_mmap_source_audit_locked()) {
+        rinfs_spin_unlock(&g_rinfs_mmap_source_lock);
+        return RINFS_ERR_CORRUPT;
+    }
+    for (uint32_t index = 0u;
+         index < RINFS_MAX_MMAP_SOURCE_REFERENCES; ++index) {
+        const RinFS_MmapSourceReference* record =
+            &g_rinfs_mmap_source_references[index];
+        const RinFS_MmapSource* source = record->source;
+        if (source != NULL && record->pin_released == 0u &&
+            record->state != RINFS_MMAP_SOURCE_RELEASED &&
+            record->mount != NULL &&
+            record->mount->dev_id == mount->dev_id &&
+            record->mount->dev_offset == mount->dev_offset &&
+            source->inode_num == ino &&
+            source->inode_generation == inode_generation) {
+            found = 1;
+            break;
+        }
+    }
+    rinfs_spin_unlock(&g_rinfs_mmap_source_lock);
+    *has_live_owners_out = found;
+    return RINFS_OK;
+}
+
 /* Called with the inode writer lease held. It blocks new open pins before a
  * zero-link inode either becomes a deferred orphan or is reclaimed now. */
 static int rinfs_content_delete_mark(RinFS_Mount* mount, uint64_t ino,
@@ -10676,6 +10739,7 @@ static int rinfs_content_delete_mark(RinFS_Mount* mount, uint64_t ino,
     int content_unlock_error = RINFS_OK;
     RinFS_ContentLeaseNode* node;
     int defer = 0;
+    int volume_live_owners = 0;
     {
         int content_lock_error = rinfs_shared_content_lock(mount);
         if (content_lock_error != RINFS_OK)
@@ -10687,7 +10751,12 @@ static int rinfs_content_delete_mark(RinFS_Mount* mount, uint64_t ino,
         defer = node->open_references != 0u;
     }
     rinfs_keep_first_error(&content_unlock_error, rinfs_shared_content_unlock(mount));
-    return rinfs_content_unlock_status((defer), content_unlock_error);
+    if (content_unlock_error != RINFS_OK)
+        return rinfs_content_unlock_status(RINFS_OK, content_unlock_error);
+    int owner_error = rinfs_volume_inode_has_live_owners(
+        mount, ino, inode_generation, &volume_live_owners);
+    if (owner_error != RINFS_OK) return owner_error;
+    return defer || volume_live_owners;
 }
 
 static int rinfs_content_delete_clear(RinFS_Mount* mount, uint64_t ino,
@@ -19979,39 +20048,32 @@ static int rinfs_mount_sized_io_unleased(
         if (scheduled_check && !mount->readonly) mount->sb.s_mount_count = 0;
     }
 
-    /* Resolve a durable rename intent before exposing the namespace. Rescue
-     * mode is the sole exception: it never writes and deliberately exposes
-     * the last on-disk view so files can be copied out for offline repair. */
-    int recovery_err = rinfs_journal_recover_mount_startup(mount);
+    /* Recovery can reclaim zero-link inodes while another mount alias still
+     * has an open handle. Serialize startup journal/orphan replay with those
+     * handles' publication and retirement on this volume. */
+    RinFS_VolumeOperationScope startup_volume_operation = {0};
+    int recovery_err = rinfs_volume_operation_scope_begin(
+        mount, &startup_volume_operation);
+    if (recovery_err == RINFS_OK)
+        recovery_err = rinfs_journal_recover_mount_startup(mount);
+    if (recovery_err == RINFS_OK &&
+        (flags & RINFS_MNT_RESCUE) == 0u) {
+        recovery_err = rinfs_orphan_intent_recover(mount);
+        if (recovery_err == RINFS_OK &&
+            (!was_clean || scheduled_check ||
+             (flags & RINFS_MNT_REPAIR) != 0u)) {
+            recovery_err = rinfs_directory_link_counts_recover(mount);
+        }
+    }
+    recovery_err = (int)rinfs_volume_operation_scope_finish_mutation(
+        &startup_volume_operation, recovery_err);
     if (recovery_err != RINFS_OK) {
-        rinfs_debug("[RinFS] Startup journal recovery failed\n");
+        rinfs_debug("[RinFS] Startup filesystem recovery failed\n");
         if ((flags & RINFS_MNT_RESCUE) != 0 &&
             recovery_err == RINFS_ERR_ROFS) {
             rinfs_debug("[RinFS] Rescue mount leaving rename intent unreplayed\n");
         } else {
             return rinfs_mount_abort_with_cleanup(mount, recovery_err);
-        }
-    }
-
-    if ((flags & RINFS_MNT_RESCUE) == 0) {
-        int orphan_err = rinfs_orphan_intent_recover(mount);
-        if (orphan_err != RINFS_OK) {
-            rinfs_debug("[RinFS] Orphan recovery failed\n");
-            if ((flags & RINFS_MNT_RDONLY) != 0 &&
-                orphan_err == RINFS_ERR_ROFS) {
-                return rinfs_mount_abort_with_cleanup(mount, orphan_err);
-            }
-            return rinfs_mount_abort_with_cleanup(mount, orphan_err);
-        }
-        if (!was_clean || scheduled_check ||
-            (flags & RINFS_MNT_REPAIR) != 0u) {
-            int link_recovery_err =
-                rinfs_directory_link_counts_recover(mount);
-            if (link_recovery_err != RINFS_OK) {
-                rinfs_debug("[RinFS] Directory link recovery failed\n");
-                return rinfs_mount_abort_with_cleanup(
-                    mount, link_recovery_err);
-            }
         }
     }
 
@@ -22021,34 +22083,61 @@ static int rinfs_unmount_core(RinFS_Mount* mount) {
     rinfs_spin_unlock(&g_rinfs_mmap_source_lock);
 
     /* A close or mmap-source release may have deferred an orphan reclaim
-     * after its last open reference disappeared.  Retry those zero-reference
-     * records here so one transient I/O failure cannot strand the mount in a
-     * permanent PENDING state. */
-    for (;;) {
-        uint64_t reclaim_ino = 0u;
-        uint32_t reclaim_generation = 0u;
-        {
-            int content_lock_error = rinfs_shared_content_lock(mount);
-            if (content_lock_error != RINFS_OK)
-                return rinfs_content_unlock_status((content_lock_error), content_unlock_error);
-        }
-        RinFS_ContentLeaseNode* node =
-            (RinFS_ContentLeaseNode*)mount->content_leases;
-        while (node != NULL) {
-            if (node->delete_pending != 0u && node->open_references == 0u &&
-                node->references == 0u && node->readers == 0u &&
-                node->writer == 0u && node->waiting_writers == 0u) {
-                reclaim_ino = node->inode_num;
-                reclaim_generation = node->inode_generation;
-                break;
+     * after its last open reference disappeared. Retry while holding the
+     * volume gate so a new alias open cannot race the final zero-link check. */
+    {
+        RinFS_VolumeOperationScope reclaim_volume_operation = {0};
+        int reclaim_scope_error = rinfs_volume_operation_scope_begin(
+            mount, &reclaim_volume_operation);
+        if (reclaim_scope_error != RINFS_OK)
+            return rinfs_content_unlock_status(
+                reclaim_scope_error, content_unlock_error);
+        for (;;) {
+            uint64_t reclaim_ino = 0u;
+            uint32_t reclaim_generation = 0u;
+            {
+                int content_lock_error = rinfs_shared_content_lock(mount);
+                if (content_lock_error != RINFS_OK) {
+                    reclaim_scope_error = (int)
+                        rinfs_volume_operation_scope_finish_mutation(
+                            &reclaim_volume_operation, content_lock_error);
+                    return rinfs_content_unlock_status(
+                        reclaim_scope_error, content_unlock_error);
+                }
             }
-            node = node->next;
+            RinFS_ContentLeaseNode* node =
+                (RinFS_ContentLeaseNode*)mount->content_leases;
+            while (node != NULL) {
+                if (node->delete_pending != 0u &&
+                    node->open_references == 0u &&
+                    node->references == 0u && node->readers == 0u &&
+                    node->writer == 0u && node->waiting_writers == 0u) {
+                    reclaim_ino = node->inode_num;
+                    reclaim_generation = node->inode_generation;
+                    break;
+                }
+                node = node->next;
+            }
+            rinfs_keep_first_error(
+                &content_unlock_error,
+                rinfs_shared_content_unlock(mount));
+            if (reclaim_ino == 0u) break;
+            reclaim_scope_error = rinfs_reclaim_deferred_inode(
+                mount, reclaim_ino, reclaim_generation);
+            if (reclaim_scope_error != RINFS_OK) {
+                reclaim_scope_error = (int)
+                    rinfs_volume_operation_scope_finish_mutation(
+                        &reclaim_volume_operation, reclaim_scope_error);
+                return rinfs_content_unlock_status(
+                    reclaim_scope_error, content_unlock_error);
+            }
         }
-        rinfs_keep_first_error(&content_unlock_error, rinfs_shared_content_unlock(mount));
-        if (reclaim_ino == 0u) break;
-        int reclaim_err = rinfs_reclaim_deferred_inode(
-            mount, reclaim_ino, reclaim_generation);
-        if (reclaim_err != RINFS_OK) return rinfs_content_unlock_status((reclaim_err), content_unlock_error);
+        reclaim_scope_error = (int)
+            rinfs_volume_operation_scope_finish_mutation(
+                &reclaim_volume_operation, RINFS_OK);
+        if (reclaim_scope_error != RINFS_OK)
+            return rinfs_content_unlock_status(
+                reclaim_scope_error, content_unlock_error);
     }
 
     /* Hold the global owner ledgers before the mount lock so an in-flight
@@ -26368,9 +26457,12 @@ int rinfs_mmap_source_release_ex(RinFS_MmapSource* source,
     } else {
         reclaim = 0;
     }
-    if (err == RINFS_OK && reclaim)
+    if (err == RINFS_OK && pin_released) {
         err = rinfs_reclaim_deferred_inode(
             mount, inode_num, inode_generation);
+        if (err == RINFS_ERR_PENDING || err == RINFS_ERR_STALE)
+            err = RINFS_OK;
+    }
     retire_result = rinfs_mmap_source_finish_retire(
         source, reference_generation, reference_cookie);
     if (retire_result != RINFS_OK) {
@@ -26615,6 +26707,8 @@ static int rinfs_close_core(RinFS_File* file) {
     if (file->content_reclaim_pending == 1 &&
         file->content_pin_active == 0) {
         int retry = rinfs_reclaim_deferred_inode(mount, ino, generation);
+        if (retry == RINFS_ERR_PENDING || retry == RINFS_ERR_STALE)
+            retry = RINFS_OK;
         if (retry != RINFS_OK) return retry;
         file->content_reclaim_pending = 0;
         file->in_use = 0;
@@ -26631,14 +26725,12 @@ static int rinfs_close_core(RinFS_File* file) {
     /* The mount-wide open-reference ledger outlives a process and can finish
      * deferred pathname removal when the final process descriptor closes. */
     delete_reap_error = rinfs_delete_on_close_reap_unscoped(mount);
-    if (!reclaim) {
-        file->in_use = 0;
-        return delete_reap_error;
-    }
-    reclaim = rinfs_reclaim_deferred_inode(mount, ino, generation);
-    if (reclaim != RINFS_OK) {
+    err = rinfs_reclaim_deferred_inode(mount, ino, generation);
+    if (err == RINFS_ERR_PENDING || err == RINFS_ERR_STALE)
+        err = RINFS_OK;
+    if (err != RINFS_OK) {
         file->content_reclaim_pending = 1;
-        return reclaim;
+        return err;
     }
     file->in_use = 0;
     return delete_reap_error;
@@ -28257,23 +28349,42 @@ static int rinfs_reclaim_deferred_inode(RinFS_Mount* mount, uint64_t ino,
     RinFS_ContentLeaseNode* lease = NULL;
     uint64_t lease_token = 0u;
     RinFS_Inode inode;
+    int has_live_owners = 0;
+    int stale_lifetime = 0;
     int err;
     if (!mount || !mount->mounted) return rinfs_content_unlock_status((RINFS_ERR_INVAL), content_unlock_error);
+    err = rinfs_volume_inode_has_live_owners(
+        mount, ino, inode_generation, &has_live_owners);
+    if (err != RINFS_OK) return err;
+    if (has_live_owners) return RINFS_ERR_PENDING;
     err = rinfs_content_lease_acquire(mount, ino, inode_generation, 1,
                                       &lease, &lease_token);
     if (err != RINFS_OK) return rinfs_content_unlock_status((err), content_unlock_error);
     err = rinfs_inode_read_internal(mount, ino, &inode);
-    if (err == RINFS_OK && inode.i_generation != inode_generation)
-        err = RINFS_ERR_STALE;
-    if (err == RINFS_OK && inode.i_links != 0u)
-        err = RINFS_ERR_STALE;
-    if (err == RINFS_OK) {
+    if (err == RINFS_ERR_NOENT) {
+        stale_lifetime = 1;
+        err = RINFS_OK;
+    }
+    if (err == RINFS_OK && !stale_lifetime &&
+        inode.i_generation != inode_generation)
+        stale_lifetime = 1;
+    if (err == RINFS_OK && !stale_lifetime &&
+        inode.i_generation == inode_generation &&
+        inode.i_links != 0u)
+        stale_lifetime = 1;
+    if (err == RINFS_OK && stale_lifetime) {
+        int clear_error = rinfs_content_delete_clear(
+            mount, ino, inode_generation, lease_token);
+        if (clear_error != RINFS_OK && clear_error != RINFS_ERR_STALE)
+            err = clear_error;
+    }
+    if (err == RINFS_OK && !stale_lifetime) {
         inode.i_size = 0u;
         err = rinfs_inode_release_from(mount, ino, &inode, 0u, 1);
     }
-    if (err == RINFS_OK)
+    if (err == RINFS_OK && !stale_lifetime)
         err = rinfs_inode_free_under_lease(mount, ino, inode_generation);
-    if (err == RINFS_OK)
+    if (err == RINFS_OK && !stale_lifetime)
         rinfs_keep_first_error(&content_unlock_error, rinfs_content_delete_clear(mount, ino, inode_generation,
                                    lease_token));
     rinfs_keep_first_error(&content_unlock_error, rinfs_content_lease_release(mount, ino, inode_generation, lease_token, 1));
@@ -28889,6 +29000,21 @@ static int rinfs_create_tmpfile_owned_unscoped(
         if (file->in_use == 1u && file->content_pin_active == 1u)
             marked_for_reclaim = rinfs_content_delete_mark(
                 mount, new_ino, file->content_pin_generation);
+        if (marked_for_reclaim < 0) {
+            rinfs_mount_force_readonly(mount);
+            if (file->in_use == 1u) {
+                int consumed = 0;
+                int retryable = 0;
+                int close_error = rinfs_close_with_disposition(
+                    file, &consumed, &retryable);
+                if (!consumed)
+                    return close_error != RINFS_OK
+                        ? close_error
+                        : (retryable ? RINFS_ERR_PENDING
+                                     : RINFS_ERR_CORRUPT);
+            }
+            return marked_for_reclaim;
+        }
         if (file->in_use == 1u) {
             int consumed = 0;
             int retryable = 0;
@@ -28909,8 +29035,22 @@ static int rinfs_create_tmpfile_owned_unscoped(
         }
         return err;
     }
-    if (!rinfs_content_delete_mark(mount, new_ino,
-                                  file->content_pin_generation)) {
+    int marked_for_reclaim = rinfs_content_delete_mark(
+        mount, new_ino, file->content_pin_generation);
+    if (marked_for_reclaim < 0) {
+        rinfs_mount_force_readonly(mount);
+        int consumed = 0;
+        int retryable = 0;
+        int close_error = rinfs_close_with_disposition(
+            file, &consumed, &retryable);
+        if (!consumed)
+            return close_error != RINFS_OK
+                ? close_error
+                : (retryable ? RINFS_ERR_PENDING : RINFS_ERR_CORRUPT);
+        if (close_error != RINFS_OK) return close_error;
+        return marked_for_reclaim;
+    }
+    if (!marked_for_reclaim) {
         int consumed = 0;
         int retryable = 0;
         int close_error = rinfs_close_with_disposition(
@@ -31224,6 +31364,8 @@ static int rinfs_closedir_core(RinFS_Dir* dir) {
     if (dir->content_reclaim_pending == 1 &&
         dir->content_pin_active == 0) {
         int retry = rinfs_reclaim_deferred_inode(mount, ino, generation);
+        if (retry == RINFS_ERR_PENDING || retry == RINFS_ERR_STALE)
+            retry = RINFS_OK;
         if (retry != RINFS_OK) return retry;
         dir->content_reclaim_pending = 0;
         dir->in_use = 0;
@@ -31239,14 +31381,12 @@ static int rinfs_closedir_core(RinFS_Dir* dir) {
         0u, 0u, 0u);
     if (err != RINFS_OK) return err;
     delete_reap_error = rinfs_delete_on_close_reap_unscoped(mount);
-    if (!reclaim) {
-        dir->in_use = 0;
-        return delete_reap_error;
-    }
-    reclaim = rinfs_reclaim_deferred_inode(mount, ino, generation);
-    if (reclaim != RINFS_OK) {
+    err = rinfs_reclaim_deferred_inode(mount, ino, generation);
+    if (err == RINFS_ERR_PENDING || err == RINFS_ERR_STALE)
+        err = RINFS_OK;
+    if (err != RINFS_OK) {
         dir->content_reclaim_pending = 1;
-        return reclaim;
+        return err;
     }
     dir->in_use = 0;
     return delete_reap_error;
@@ -33126,6 +33266,13 @@ static int rinfs_release_replaced_inode(RinFS_Mount* mount, uint64_t ino,
         return rinfs_content_unlock_status((err), content_unlock_error);
     }
     defer = rinfs_content_delete_mark(mount, ino, generation);
+    if (defer < 0) {
+        rinfs_mount_force_readonly(mount);
+        rinfs_keep_first_error(&content_unlock_error,
+            rinfs_content_lease_release(mount, ino, generation,
+                                        lease_token, 1));
+        return rinfs_content_unlock_status(defer, content_unlock_error);
+    }
     if (defer) {
         err = rinfs_inode_orphan_commit(mount, ino, &inode, 1);
         rinfs_keep_first_error(&content_unlock_error, rinfs_content_lease_release(mount, ino, generation, lease_token, 1));
@@ -33781,6 +33928,15 @@ static int rinfs_unlink_internal(RinFS_Mount* mount, uint64_t dir_ino,
     if (file_inode.i_links == 0) {
         defer_reclaim = rinfs_content_delete_mark(
             mount, file_ino, inode_generation);
+        if (defer_reclaim < 0) {
+            rinfs_mount_force_readonly(mount);
+            rinfs_keep_first_error(&content_unlock_error,
+                rinfs_content_lease_release(mount, file_ino,
+                                            inode_generation, lease_token,
+                                            1));
+            return rinfs_content_unlock_status(
+                defer_reclaim, content_unlock_error);
+        }
         if (defer_reclaim) {
             /* Keep size/map/data intact for existing open file objects. The
              * final close reclaims this zero-link lifetime. */
@@ -34001,6 +34157,19 @@ static int rinfs_rmdir_internal(RinFS_Mount* mount, uint64_t parent_ino,
     }
     defer_reclaim = rinfs_content_delete_mark(
         mount, dir_ino, inode_generation);
+    if (defer_reclaim < 0) {
+        if (journal_enabled)
+            rinfs_mount_recovery_fence(
+                mount, RINFS_READONLY_RECOVERY_NAMESPACE_JOURNAL,
+                defer_reclaim);
+        else
+            rinfs_mount_force_readonly(mount);
+        rinfs_keep_first_error(&content_unlock_error,
+            rinfs_content_lease_release(mount, dir_ino,
+                                        inode_generation, lease_token, 1));
+        return rinfs_content_unlock_status(
+            defer_reclaim, content_unlock_error);
+    }
 
     /* Keep the zero-link inode and journal record until the parent link count
      * is durably recounted. Mount recovery replays this exact step if power is
