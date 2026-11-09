@@ -25925,6 +25925,7 @@ int rinfs_mmap_source_sync_range(RinFS_MmapSource* source,
                                 uint64_t reference_cookie,
                                 uint64_t first_page,
                                 uint64_t page_count) {
+    RinFS_VolumeOperationScope volume_operation = {0};
     int err;
     if (!source || expected_inode == 0u || page_count == 0u ||
         first_page > UINT64_MAX - page_count)
@@ -25932,9 +25933,19 @@ int rinfs_mmap_source_sync_range(RinFS_MmapSource* source,
     err = rinfs_mmap_source_begin_operation(
         source, reference_generation, reference_cookie);
     if (err != RINFS_OK) return err;
-    err = rinfs_mmap_source_sync_range_impl(
-        source, expected_inode, reference_generation, reference_cookie,
-        first_page, page_count);
+    if (!source->mount) {
+        err = RINFS_ERR_STALE;
+    } else {
+        err = rinfs_volume_operation_scope_begin(
+            source->mount, &volume_operation);
+        if (err == RINFS_OK) {
+            err = rinfs_mmap_source_sync_range_impl(
+                source, expected_inode, reference_generation,
+                reference_cookie, first_page, page_count);
+            err = (int)rinfs_volume_operation_scope_finish_mutation(
+                &volume_operation, err);
+        }
+    }
     rinfs_mmap_source_end_operation(
         source, reference_generation, reference_cookie);
     return err;
