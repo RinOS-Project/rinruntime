@@ -1879,6 +1879,13 @@ static int rinfs_inode_write_internal(RinFS_Mount* mount, uint64_t ino,
 static int rinfs_sync_internal(RinFS_Mount* mount);
 static int rinfs_path_lookup_unscoped(RinFS_Mount* mount, const char* path,
                                       uint64_t* ino, RinFS_Inode* inode);
+static int rinfs_delete_on_close_reap_unscoped(RinFS_Mount* mount);
+static int rinfs_unlink_entry_expected_unscoped(
+    RinFS_Mount* mount, uint64_t parent_ino, uint32_t parent_generation,
+    const char* name, uint64_t expected_inode, uint32_t expected_generation);
+static int rinfs_rmdir_entry_expected_unscoped(
+    RinFS_Mount* mount, uint64_t parent_ino, uint32_t parent_generation,
+    const char* name, uint64_t expected_inode, uint32_t expected_generation);
 static int rinfs_inode_alloc_unscoped(RinFS_Mount* mount, uint64_t* ino);
 static int rinfs_inode_alloc_internal(RinFS_Mount* mount, uint64_t* ino);
 static int rinfs_inode_free_unscoped(RinFS_Mount* mount, uint64_t ino);
@@ -26503,15 +26510,15 @@ int rinfs_open(RinFS_Mount* mount, const char* path, int flags,
     if (!mount || !mount->mounted || !path || !file)
         return RINFS_ERR_INVAL;
     rinfs_memset(file, 0, sizeof(*file));
-    error = rinfs_delete_on_close_reap(mount);
-    if (error != RINFS_OK) return error;
     error = rinfs_mount_operation_scope_begin(mount, &operation);
     if (error != RINFS_OK) return error;
     error = rinfs_volume_operation_scope_begin(mount, &volume_operation);
     if (error != RINFS_OK)
         return rinfs_open_file_scope_finish(&operation, error, file);
-    error = rinfs_open_unscoped(mount, path, flags, file);
-    error = (int)rinfs_volume_operation_scope_finish(
+    error = rinfs_delete_on_close_reap_unscoped(mount);
+    if (error == RINFS_OK)
+        error = rinfs_open_unscoped(mount, path, flags, file);
+    error = (int)rinfs_volume_operation_scope_finish_mutation(
         &volume_operation, error);
     return rinfs_open_file_scope_finish(&operation, error, file);
 }
@@ -26559,15 +26566,15 @@ int rinfs_open_ino(RinFS_Mount* mount, uint64_t ino, int flags,
     int error;
     if (!mount || !mount->mounted || !file) return RINFS_ERR_INVAL;
     rinfs_memset(file, 0, sizeof(*file));
-    error = rinfs_delete_on_close_reap(mount);
-    if (error != RINFS_OK) return error;
     error = rinfs_mount_operation_scope_begin(mount, &operation);
     if (error != RINFS_OK) return error;
     error = rinfs_volume_operation_scope_begin(mount, &volume_operation);
     if (error != RINFS_OK)
         return rinfs_open_file_scope_finish(&operation, error, file);
-    error = rinfs_open_ino_unscoped(mount, ino, flags, file, 0);
-    error = (int)rinfs_volume_operation_scope_finish(
+    error = rinfs_delete_on_close_reap_unscoped(mount);
+    if (error == RINFS_OK)
+        error = rinfs_open_ino_unscoped(mount, ino, flags, file, 0);
+    error = (int)rinfs_volume_operation_scope_finish_mutation(
         &volume_operation, error);
     return rinfs_open_file_scope_finish(&operation, error, file);
 }
@@ -26611,7 +26618,7 @@ static int rinfs_close_core(RinFS_File* file) {
         if (retry != RINFS_OK) return retry;
         file->content_reclaim_pending = 0;
         file->in_use = 0;
-        return rinfs_delete_on_close_reap(mount);
+        return rinfs_delete_on_close_reap_unscoped(mount);
     }
     if (file->content_reclaim_pending != 0 ||
         file->content_pin_active != 1) return RINFS_ERR_CORRUPT;
@@ -26623,7 +26630,7 @@ static int rinfs_close_core(RinFS_File* file) {
     if (err != RINFS_OK) return err;
     /* The mount-wide open-reference ledger outlives a process and can finish
      * deferred pathname removal when the final process descriptor closes. */
-    delete_reap_error = rinfs_delete_on_close_reap(mount);
+    delete_reap_error = rinfs_delete_on_close_reap_unscoped(mount);
     if (!reclaim) {
         file->in_use = 0;
         return delete_reap_error;
@@ -31220,7 +31227,7 @@ static int rinfs_closedir_core(RinFS_Dir* dir) {
         if (retry != RINFS_OK) return retry;
         dir->content_reclaim_pending = 0;
         dir->in_use = 0;
-        return rinfs_delete_on_close_reap(mount);
+        return rinfs_delete_on_close_reap_unscoped(mount);
     }
     if (dir->content_reclaim_pending != 0 ||
         dir->content_pin_active != 1) return RINFS_ERR_CORRUPT;
@@ -31231,7 +31238,7 @@ static int rinfs_closedir_core(RinFS_Dir* dir) {
         dir->close_reference_cookie, dir->close_reference_mount_epoch,
         0u, 0u, 0u);
     if (err != RINFS_OK) return err;
-    delete_reap_error = rinfs_delete_on_close_reap(mount);
+    delete_reap_error = rinfs_delete_on_close_reap_unscoped(mount);
     if (!reclaim) {
         dir->in_use = 0;
         return delete_reap_error;
@@ -31900,13 +31907,19 @@ int rinfs_delete_on_close_register_scoped_v1(
     int directory, const RinFS_DeleteOnCloseWatchScopeV1* watch_scope,
     const char* path) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
     int error;
     if (!mount) return RINFS_ERR_INVAL;
     error = rinfs_mount_operation_scope_begin(mount, &operation);
     if (error != RINFS_OK) return error;
+    error = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (error != RINFS_OK)
+        return rinfs_mount_operation_scope_finish(&operation, error);
     error = rinfs_delete_on_close_register_unscoped(
         mount, parent_ino, parent_generation, name, target_ino,
         target_generation, directory, watch_scope, path);
+    error = (int)rinfs_volume_operation_scope_finish_mutation(
+        &volume_operation, error);
     return rinfs_mount_operation_scope_finish(&operation, error);
 }
 
@@ -32010,7 +32023,7 @@ static int rinfs_delete_on_close_reconstruct_path(
         uint64_t parent;
         if (++traversed >= mount->sb.s_inode_count)
             return RINFS_ERR_CORRUPT;
-        result = rinfs_lookup(mount, current, "..", &parent);
+        result = rinfs_lookup_unscoped(mount, current, "..", &parent);
         if (result != RINFS_OK || parent == 0u || parent == current)
             return result == RINFS_OK ? RINFS_ERR_CORRUPT : result;
         result = rinfs_delete_on_close_find_directory_name(
@@ -32096,16 +32109,17 @@ static int rinfs_delete_on_close_reap_inode(RinFS_Mount* mount,
                 parent_inode.i_generation != parent_generation) {
                 satisfied = 1;
             } else if (result == RINFS_OK) {
-                result = rinfs_lookup(mount, parent_ino, name, &found_ino);
+                result = rinfs_lookup_unscoped(
+                    mount, parent_ino, name, &found_ino);
                 if (result == RINFS_ERR_NOENT ||
                     (result == RINFS_OK && found_ino != target_ino)) {
                     satisfied = 1;
                 } else if (result == RINFS_OK) {
                     result = directory
-                        ? rinfs_rmdir_entry_expected(
+                        ? rinfs_rmdir_entry_expected_unscoped(
                               mount, parent_ino, parent_generation, name,
                               target_ino, target_generation)
-                        : rinfs_unlink_entry_expected(
+                        : rinfs_unlink_entry_expected_unscoped(
                               mount, parent_ino, parent_generation, name,
                               target_ino, target_generation);
                     if (result == RINFS_OK) removed = 1;
@@ -37664,6 +37678,7 @@ int rinfs_symlink_owned_operation_token(
 int rinfs_close_with_disposition(RinFS_File* file, int* consumed_out,
                                  int* retryable_out) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
     RinFS_Mount* mount;
     int error;
     if (!file || !consumed_out || !retryable_out)
@@ -37677,14 +37692,20 @@ int rinfs_close_with_disposition(RinFS_File* file, int* consumed_out,
             file, consumed_out, retryable_out);
     error = rinfs_mount_operation_scope_begin(mount, &operation);
     if (error != RINFS_OK) return error;
+    error = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (error != RINFS_OK)
+        return rinfs_mount_operation_scope_finish(&operation, error);
     error = rinfs_close_with_disposition_unscoped(
         file, consumed_out, retryable_out);
+    error = (int)rinfs_volume_operation_scope_finish_mutation(
+        &volume_operation, error);
     return rinfs_mount_operation_scope_finish(&operation, error);
 }
 
 int rinfs_closedir_with_disposition(RinFS_Dir* dir, int* consumed_out,
                                     int* retryable_out) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
     RinFS_Mount* mount;
     int error;
     if (!dir || !consumed_out || !retryable_out)
@@ -37698,8 +37719,13 @@ int rinfs_closedir_with_disposition(RinFS_Dir* dir, int* consumed_out,
             dir, consumed_out, retryable_out);
     error = rinfs_mount_operation_scope_begin(mount, &operation);
     if (error != RINFS_OK) return error;
+    error = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (error != RINFS_OK)
+        return rinfs_mount_operation_scope_finish(&operation, error);
     error = rinfs_closedir_with_disposition_unscoped(
         dir, consumed_out, retryable_out);
+    error = (int)rinfs_volume_operation_scope_finish_mutation(
+        &volume_operation, error);
     return rinfs_mount_operation_scope_finish(&operation, error);
 }
 
@@ -38259,9 +38285,22 @@ int rinfs_stat(RinFS_Mount* mount, const char* path, RinFS_Inode* inode) {
         rinfs_memset(inode, 0, sizeof(*inode));
     return error;
 }
-RINFS_MOUNT_SCOPE_WRAPPER(
-    rinfs_delete_on_close_reap, rinfs_delete_on_close_reap_unscoped,
-    (RinFS_Mount* mount), (mount))
+int rinfs_delete_on_close_reap(RinFS_Mount* mount) {
+    RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
+    int error;
+    if (!mount || !mount->mounted)
+        return rinfs_delete_on_close_reap_unscoped(mount);
+    error = rinfs_mount_operation_scope_begin(mount, &operation);
+    if (error != RINFS_OK) return error;
+    error = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (error != RINFS_OK)
+        return rinfs_mount_operation_scope_finish(&operation, error);
+    error = rinfs_delete_on_close_reap_unscoped(mount);
+    error = (int)rinfs_volume_operation_scope_finish_mutation(
+        &volume_operation, error);
+    return rinfs_mount_operation_scope_finish(&operation, error);
+}
 static void rinfs_readlink_output_clear(char* buf, uint32_t size) {
     uint32_t clear_size = size < RINFS_SYMLINK_MAX
         ? size : RINFS_SYMLINK_MAX;
