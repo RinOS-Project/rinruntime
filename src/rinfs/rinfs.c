@@ -33091,9 +33091,13 @@ static int rinfs_unlink_internal(RinFS_Mount* mount, uint64_t dir_ino,
 
 int rinfs_unlink(RinFS_Mount* mount, uint64_t dir_ino, const char* name) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_QuotaOperation quota_operation = {0};
     int result = rinfs_mount_operation_scope_begin(mount, &operation);
     if (result != RINFS_OK) return result;
-    result = rinfs_unlink_internal(mount, dir_ino, name, 0u, 0u);
+    result = rinfs_quota_operation_lock(mount, &quota_operation);
+    if (result == RINFS_OK)
+        result = rinfs_unlink_internal(mount, dir_ino, name, 0u, 0u);
+    result = rinfs_quota_operation_end(&quota_operation, result);
     return rinfs_mount_operation_scope_finish(&operation, result);
 }
 
@@ -33101,13 +33105,17 @@ int rinfs_unlink_expected(RinFS_Mount* mount, uint64_t dir_ino,
                           const char* name, uint64_t expected_inode,
                           uint32_t expected_generation) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_QuotaOperation quota_operation = {0};
     int result;
     if (expected_inode == 0u || expected_generation == 0u)
         return RINFS_ERR_INVAL;
     result = rinfs_mount_operation_scope_begin(mount, &operation);
     if (result != RINFS_OK) return result;
-    result = rinfs_unlink_internal(mount, dir_ino, name, expected_inode,
-                                   expected_generation);
+    result = rinfs_quota_operation_lock(mount, &quota_operation);
+    if (result == RINFS_OK)
+        result = rinfs_unlink_internal(mount, dir_ino, name, expected_inode,
+                                       expected_generation);
+    result = rinfs_quota_operation_end(&quota_operation, result);
     return rinfs_mount_operation_scope_finish(&operation, result);
 }
 
@@ -33321,14 +33329,18 @@ static int rinfs_rmdir_internal(RinFS_Mount* mount, uint64_t parent_ino,
 /* Remove an empty directory. */
 int rinfs_rmdir(RinFS_Mount* mount, uint64_t parent_ino, const char* name) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_QuotaOperation quota_operation = {0};
     int result;
     result = rinfs_mount_operation_scope_begin(mount, &operation);
     if (result != RINFS_OK) return result;
-    result = rinfs_journal_transaction_lock(mount);
+    result = rinfs_quota_operation_lock(mount, &quota_operation);
+    if (result == RINFS_OK)
+        result = rinfs_journal_transaction_lock(mount);
     if (result == RINFS_OK) {
         result = rinfs_rmdir_internal(mount, parent_ino, name, 0u, 0u);
         result = rinfs_journal_transaction_unlock_status(mount, result);
     }
+    result = rinfs_quota_operation_end(&quota_operation, result);
     return rinfs_mount_operation_scope_finish(&operation, result);
 }
 
@@ -33336,17 +33348,21 @@ int rinfs_rmdir_expected(RinFS_Mount* mount, uint64_t parent_ino,
                          const char* name, uint64_t expected_inode,
                          uint32_t expected_generation) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_QuotaOperation quota_operation = {0};
     int result;
     if (expected_inode == 0u || expected_generation == 0u)
         return RINFS_ERR_INVAL;
     result = rinfs_mount_operation_scope_begin(mount, &operation);
     if (result != RINFS_OK) return result;
-    result = rinfs_journal_transaction_lock(mount);
+    result = rinfs_quota_operation_lock(mount, &quota_operation);
+    if (result == RINFS_OK)
+        result = rinfs_journal_transaction_lock(mount);
     if (result == RINFS_OK) {
         result = rinfs_rmdir_internal(
             mount, parent_ino, name, expected_inode, expected_generation);
         result = rinfs_journal_transaction_unlock_status(mount, result);
     }
+    result = rinfs_quota_operation_end(&quota_operation, result);
     return rinfs_mount_operation_scope_finish(&operation, result);
 }
 
@@ -36820,15 +36836,19 @@ int rinfs_unlink_entry_expected(RinFS_Mount* mount, uint64_t parent_ino,
                                 uint64_t expected_inode,
                                 uint32_t expected_generation) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_QuotaOperation quota_operation = {0};
     int error;
     if (!mount || !name || parent_ino == 0u || parent_generation == 0u ||
         expected_inode == 0u || expected_generation == 0u)
         return RINFS_ERR_INVAL;
     error = rinfs_mount_operation_scope_begin(mount, &operation);
     if (error != RINFS_OK) return error;
-    error = rinfs_unlink_entry_expected_unscoped(
-        mount, parent_ino, parent_generation, name, expected_inode,
-        expected_generation);
+    error = rinfs_quota_operation_lock(mount, &quota_operation);
+    if (error == RINFS_OK)
+        error = rinfs_unlink_entry_expected_unscoped(
+            mount, parent_ino, parent_generation, name, expected_inode,
+            expected_generation);
+    error = rinfs_quota_operation_end(&quota_operation, error);
     return rinfs_mount_operation_scope_finish(&operation, error);
 }
 
@@ -36837,15 +36857,19 @@ int rinfs_rmdir_entry_expected(RinFS_Mount* mount, uint64_t parent_ino,
                                uint64_t expected_inode,
                                uint32_t expected_generation) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_QuotaOperation quota_operation = {0};
     int error;
     if (!mount || !name || parent_ino == 0u || parent_generation == 0u ||
         expected_inode == 0u || expected_generation == 0u)
         return RINFS_ERR_INVAL;
     error = rinfs_mount_operation_scope_begin(mount, &operation);
     if (error != RINFS_OK) return error;
-    error = rinfs_rmdir_entry_expected_unscoped(
-        mount, parent_ino, parent_generation, name, expected_inode,
-        expected_generation);
+    error = rinfs_quota_operation_lock(mount, &quota_operation);
+    if (error == RINFS_OK)
+        error = rinfs_rmdir_entry_expected_unscoped(
+            mount, parent_ino, parent_generation, name, expected_inode,
+            expected_generation);
+    error = rinfs_quota_operation_end(&quota_operation, error);
     return rinfs_mount_operation_scope_finish(&operation, error);
 }
 
