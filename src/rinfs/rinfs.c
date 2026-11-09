@@ -14996,7 +14996,7 @@ static int rinfs_path_lookup_internal(
             if (current_ino != RINFS_INODE_ROOT) {
                 uint64_t parent_ino = 0u;
                 RinFS_Inode parent_inode;
-                int result = rinfs_lookup(mount, current_ino, "..",
+                int result = rinfs_lookup_unscoped(mount, current_ino, "..",
                                           &parent_ino);
                 if (result != RINFS_OK) return result;
                 result = rinfs_inode_read(mount, parent_ino, &parent_inode);
@@ -15014,7 +15014,7 @@ static int rinfs_path_lookup_internal(
         }
 
         uint64_t next_ino = 0u;
-        int result = rinfs_lookup(mount, current_ino, component, &next_ino);
+        int result = rinfs_lookup_unscoped(mount, current_ino, component, &next_ino);
         if (result != RINFS_OK) return result;
         RinFS_Inode next_inode;
         result = rinfs_inode_read(mount, next_ino, &next_inode);
@@ -23883,7 +23883,7 @@ static int rinfs_quota_parent_growth_reserve(
     if (error != RINFS_OK) return error;
     if ((parent.i_mode >> 12u) != RINFS_FT_DIR)
         return RINFS_ERR_NOTDIR;
-    error = rinfs_lookup(mount, parent_ino, name, &existing_ino);
+    error = rinfs_lookup_unscoped(mount, parent_ino, name, &existing_ino);
     if (error == RINFS_OK) return RINFS_OK; /* Duplicate; no new block. */
     if (error != RINFS_ERR_NOENT) return error;
     block_size = mount->sb.s_block_size;
@@ -27917,7 +27917,7 @@ static int dir_add_entry(RinFS_Mount* mount, uint64_t dir_ino,
                          const char* name, uint64_t child_ino,
                          uint8_t file_type) {
     uint64_t existing_ino;
-    int result = rinfs_lookup(mount, dir_ino, name, &existing_ino);
+    int result = rinfs_lookup_unscoped(mount, dir_ino, name, &existing_ino);
     if (result == RINFS_OK) return RINFS_ERR_EXIST;
     if (result != RINFS_ERR_NOENT) return result;
     return dir_add_entry_internal(mount, dir_ino, name, child_ino,
@@ -28059,7 +28059,7 @@ static int rinfs_createat_owned_unscoped(RinFS_Mount* mount,
     if ((parent_inode.i_mode >> 12) != RINFS_FT_DIR) return RINFS_ERR_NOTDIR;
     if ((parent_inode.i_flags & (RINFS_IFLG_IMMUT | RINFS_IFLG_APPEND)) != 0)
         return RINFS_ERR_INVAL;
-    err = rinfs_lookup(mount, parent_ino, name, &existing_ino);
+    err = rinfs_lookup_unscoped(mount, parent_ino, name, &existing_ino);
     if (err == RINFS_OK) return RINFS_ERR_EXIST;
     if (err != RINFS_ERR_NOENT) return err;
 
@@ -28149,7 +28149,7 @@ static int rinfs_mknodat_owned_unscoped(
         return RINFS_ERR_NOTDIR;
     if ((parent_inode.i_flags & (RINFS_IFLG_IMMUT | RINFS_IFLG_APPEND)) != 0u)
         return RINFS_ERR_INVAL;
-    err = rinfs_lookup(mount, parent_ino, name, &existing_ino);
+    err = rinfs_lookup_unscoped(mount, parent_ino, name, &existing_ino);
     if (err == RINFS_OK) return RINFS_ERR_EXIST;
     if (err != RINFS_ERR_NOENT) return err;
 
@@ -28394,7 +28394,7 @@ static int rinfs_mkdirat_owned_unscoped(
     if ((parent_inode.i_flags & (RINFS_IFLG_IMMUT | RINFS_IFLG_APPEND)) != 0) {
         return RINFS_ERR_INVAL;
     }
-    err = rinfs_lookup(mount, parent_ino, name, &existing_ino);
+    err = rinfs_lookup_unscoped(mount, parent_ino, name, &existing_ino);
     if (err == RINFS_OK) return RINFS_ERR_EXIST;
     if (err != RINFS_ERR_NOENT) return err;
 
@@ -31149,7 +31149,7 @@ static int rinfs_delete_on_close_register_unscoped(
         result = result == RINFS_OK ? RINFS_ERR_STALE : result;
         goto done;
     }
-    result = rinfs_lookup(mount, parent_ino, name, &found_ino);
+    result = rinfs_lookup_unscoped(mount, parent_ino, name, &found_ino);
     if (result != RINFS_OK || found_ino != target_ino) {
         result = result == RINFS_OK ? RINFS_ERR_STALE : result;
         goto done;
@@ -32265,7 +32265,7 @@ static int rinfs_rmdir_journal_recover(
         (target_inode.i_mode >> 12u) != RINFS_FT_DIR)
         return err == RINFS_OK ? RINFS_ERR_CORRUPT : err;
 
-    err = rinfs_lookup(mount, record->old_dir, record->old_name,
+    err = rinfs_lookup_unscoped(mount, record->old_dir, record->old_name,
                        &observed_ino);
     if (err == RINFS_OK) {
         /* The old entry means removal never committed. A different inode at
@@ -32324,9 +32324,9 @@ static int rinfs_rename_journal_recover(RinFS_Mount* mount) {
             (exchanged_inode.i_mode >> 12u) != record.old_type)
             return RINFS_ERR_CORRUPT;
 
-        old_state = rinfs_lookup(mount, record.old_dir, record.old_name,
+        old_state = rinfs_lookup_unscoped(mount, record.old_dir, record.old_name,
                                  &old_observed);
-        new_state = rinfs_lookup(mount, record.new_dir, record.new_name,
+        new_state = rinfs_lookup_unscoped(mount, record.new_dir, record.new_name,
                                  &new_observed);
         if ((old_state != RINFS_OK && old_state != RINFS_ERR_NOENT) ||
             (new_state != RINFS_OK && new_state != RINFS_ERR_NOENT) ||
@@ -32377,7 +32377,7 @@ static int rinfs_rename_journal_recover(RinFS_Mount* mount) {
     }
 
     uint64_t ino;
-    err = rinfs_lookup(mount, record.new_dir, record.new_name, &ino);
+    err = rinfs_lookup_unscoped(mount, record.new_dir, record.new_name, &ino);
     if (err == RINFS_OK && ino != record.old_ino) {
         if ((record.flags & RINFS_RENAME_HAS_REPLACED) == 0 ||
             ino != record.replaced_ino) {
@@ -32394,7 +32394,7 @@ static int rinfs_rename_journal_recover(RinFS_Mount* mount) {
     }
     if (err != RINFS_OK) return err;
 
-    err = rinfs_lookup(mount, record.old_dir, record.old_name, &ino);
+    err = rinfs_lookup_unscoped(mount, record.old_dir, record.old_name, &ino);
     if (err == RINFS_OK) {
         if (ino != record.old_ino) return RINFS_ERR_CORRUPT;
         err = rinfs_dirent_remove(mount, record.old_dir, record.old_name);
@@ -32545,7 +32545,7 @@ static int rinfs_directory_contains(RinFS_Mount* mount,
             return RINFS_OK;
         }
         if (current == RINFS_INODE_ROOT) return RINFS_OK;
-        result = rinfs_lookup(mount, current, "..", &parent);
+        result = rinfs_lookup_unscoped(mount, current, "..", &parent);
         if (result != RINFS_OK) return result;
         if (parent == 0u || parent == current) return RINFS_ERR_CORRUPT;
         current = parent;
@@ -32591,7 +32591,7 @@ static int rinfs_rename_impl(RinFS_Mount* mount, uint64_t old_dir,
         if (expected_source_inode != 0u) {
             uint64_t actual_inode = 0u;
             RinFS_Inode actual;
-            int expected_result = rinfs_lookup(
+            int expected_result = rinfs_lookup_unscoped(
                 mount, old_dir, old_name, &actual_inode);
             if (expected_result != RINFS_OK) return expected_result;
             expected_result = rinfs_inode_read(mount, actual_inode, &actual);
@@ -32604,7 +32604,7 @@ static int rinfs_rename_impl(RinFS_Mount* mount, uint64_t old_dir,
     }
 
     uint64_t old_ino;
-    int err = rinfs_lookup(mount, old_dir, old_name, &old_ino);
+    int err = rinfs_lookup_unscoped(mount, old_dir, old_name, &old_ino);
     if (err != RINFS_OK) return err;
 
     RinFS_Inode old_inode;
@@ -32639,7 +32639,7 @@ static int rinfs_rename_impl(RinFS_Mount* mount, uint64_t old_dir,
     uint64_t new_existing_ino = 0;
     RinFS_Inode new_existing_inode;
     int has_new_existing = 0;
-    err = rinfs_lookup(mount, new_dir, new_name, &new_existing_ino);
+    err = rinfs_lookup_unscoped(mount, new_dir, new_name, &new_existing_ino);
     if (err == RINFS_OK) {
         if (rename_mode == RINFS_RENAME_MODE_NOREPLACE)
             return RINFS_ERR_EXIST;
@@ -33059,7 +33059,7 @@ static int rinfs_unlink_internal(RinFS_Mount* mount, uint64_t dir_ino,
     
     /* Look up the file */
     uint64_t file_ino;
-    int err = rinfs_lookup(mount, dir_ino, name, &file_ino);
+    int err = rinfs_lookup_unscoped(mount, dir_ino, name, &file_ino);
     if (err != RINFS_OK) return rinfs_content_unlock_status((err), content_unlock_error);
     if (expected_inode != 0u && file_ino != expected_inode)
         return rinfs_content_unlock_status((RINFS_ERR_STALE), content_unlock_error);
@@ -33235,7 +33235,7 @@ static int rinfs_rmdir_internal(RinFS_Mount* mount, uint64_t parent_ino,
     
     /* Look up the directory */
     uint64_t dir_ino;
-    int err = rinfs_lookup(mount, parent_ino, name, &dir_ino);
+    int err = rinfs_lookup_unscoped(mount, parent_ino, name, &dir_ino);
     if (err != RINFS_OK) return rinfs_content_unlock_status((err), content_unlock_error);
     if (expected_inode != 0u && dir_ino != expected_inode)
         return rinfs_content_unlock_status((RINFS_ERR_STALE), content_unlock_error);
@@ -33468,7 +33468,7 @@ static int rinfs_link_unscoped(RinFS_Mount* mount, uint64_t dir_ino,
 
     /* Check if name already exists */
     uint64_t existing;
-    if (rinfs_lookup(mount, dir_ino, name, &existing) == RINFS_OK) {
+    if (rinfs_lookup_unscoped(mount, dir_ino, name, &existing) == RINFS_OK) {
         return RINFS_ERR_EXIST;
     }
 
@@ -33568,7 +33568,7 @@ static int rinfs_link_tmpfile_core(RinFS_File* file, uint64_t dir_ino,
         result = RINFS_ERR_INVAL;
         goto done;
     }
-    result = rinfs_lookup(mount, dir_ino, name, &existing_ino);
+    result = rinfs_lookup_unscoped(mount, dir_ino, name, &existing_ino);
     if (result == RINFS_OK) {
         result = RINFS_ERR_EXIST;
         goto done;
@@ -33578,7 +33578,7 @@ static int rinfs_link_tmpfile_core(RinFS_File* file, uint64_t dir_ino,
     result = rinfs_dirent_add_unscoped(
         mount, dir_ino, name, file->inode_num, RINFS_FT_REG);
     if (result != RINFS_OK) {
-        int lookup = rinfs_lookup(mount, dir_ino, name, &existing_ino);
+        int lookup = rinfs_lookup_unscoped(mount, dir_ino, name, &existing_ino);
         if (lookup != RINFS_OK || existing_ino != file->inode_num)
             goto done;
         /* The namespace block can be committed even if the caller reports a
@@ -33684,7 +33684,7 @@ static int rinfs_symlink_owned_unscoped(
 
     /* Check if name already exists */
     uint64_t existing;
-    err = rinfs_lookup(mount, dir_ino, name, &existing);
+    err = rinfs_lookup_unscoped(mount, dir_ino, name, &existing);
     if (err == RINFS_OK) return RINFS_ERR_EXIST;
     if (err != RINFS_ERR_NOENT) return err;
 
@@ -37218,6 +37218,7 @@ RINFS_MOUNT_SCOPE_WRAPPER(
 int rinfs_lookup(RinFS_Mount* mount, uint64_t dir_ino, const char* name,
                  uint64_t* ino) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
     int error;
     if (ino) *ino = 0u;
     if (!mount || !mount->mounted) {
@@ -37227,7 +37228,15 @@ int rinfs_lookup(RinFS_Mount* mount, uint64_t dir_ino, const char* name,
     }
     error = rinfs_mount_operation_scope_begin(mount, &operation);
     if (error != RINFS_OK) return error;
+    error = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (error != RINFS_OK) {
+        error = rinfs_mount_operation_scope_finish(&operation, error);
+        if (ino) *ino = 0u;
+        return error;
+    }
     error = rinfs_lookup_unscoped(mount, dir_ino, name, ino);
+    error = (int)rinfs_volume_operation_scope_finish(
+        &volume_operation, error);
     error = rinfs_mount_operation_scope_finish(&operation, error);
     if (error != RINFS_OK && ino) *ino = 0u;
     return error;
