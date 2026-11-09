@@ -12661,25 +12661,69 @@ int rinfs_xattr_copy(RinFS_Mount* source_mount, uint64_t source_ino,
                      RinFS_Mount* destination_mount,
                      uint64_t destination_ino) {
     RinFS_MountOperationPairScope operation = {0};
+    RinFS_VolumeOperationScope source_volume = {0};
+    RinFS_VolumeOperationScope destination_volume = {0};
     RinFS_Inode source;
     RinFS_Inode destination;
     uint8_t* source_block = NULL;
     uint8_t* destination_block = NULL;
     uint32_t bytes_used;
+    int same_volume;
+    int source_volume_first = 0;
+    int mutation_started = 0;
     int result;
     if (source_mount == NULL || destination_mount == NULL ||
         !source_mount->mounted || !destination_mount->mounted ||
         destination_mount->readonly) return RINFS_ERR_INVAL;
     if (source_mount == destination_mount && source_ino == destination_ino)
         return RINFS_OK;
+    same_volume = source_mount->dev_id == destination_mount->dev_id &&
+        source_mount->dev_offset == destination_mount->dev_offset;
     result = rinfs_mount_operation_pair_scope_begin(
         source_mount, destination_mount, &operation);
     if (result != RINFS_OK) return result;
+    if (same_volume) {
+        result = rinfs_volume_operation_scope_begin(
+            destination_mount, &destination_volume);
+        if (result != RINFS_OK) goto done;
+        /* One gate protects both aliases of this volume. Synchronize the
+         * source alias too, since the copy reads through its mount-local
+         * inode cache after acquiring the destination alias's gate. */
+        if (source_mount != destination_mount &&
+            source_mount->volume_cache_generation !=
+                destination_volume.lock->cache_generation) {
+            result = rinfs_inode_cache_invalidate(source_mount, 0u);
+            if (result != RINFS_OK) goto done;
+            source_mount->volume_cache_generation =
+                destination_volume.lock->cache_generation;
+        }
+    } else {
+        source_volume_first = source_mount->dev_id < destination_mount->dev_id ||
+            (source_mount->dev_id == destination_mount->dev_id &&
+             source_mount->dev_offset < destination_mount->dev_offset);
+        {
+            RinFS_Mount* first_mount = source_volume_first
+                ? source_mount : destination_mount;
+            RinFS_VolumeOperationScope* first_scope = source_volume_first
+                ? &source_volume : &destination_volume;
+            RinFS_Mount* second_mount = source_volume_first
+                ? destination_mount : source_mount;
+            RinFS_VolumeOperationScope* second_scope = source_volume_first
+                ? &destination_volume : &source_volume;
+            result = rinfs_volume_operation_scope_begin(
+                first_mount, first_scope);
+            if (result != RINFS_OK) goto done;
+            result = rinfs_volume_operation_scope_begin(
+                second_mount, second_scope);
+            if (result != RINFS_OK) goto done;
+        }
+    }
     result = rinfs_inode_read_internal(source_mount, source_ino, &source);
     if (result != RINFS_OK) goto done;
     result = rinfs_inode_read_internal(destination_mount, destination_ino, &destination);
     if (result != RINFS_OK) goto done;
     if (source.i_xattr_block == 0u) {
+        mutation_started = 1;
         result = rinfs_xattr_commit_block(
             destination_mount, destination_ino, &destination, 0u, NULL);
         goto done;
@@ -12734,11 +12778,13 @@ int rinfs_xattr_copy(RinFS_Mount* source_mount, uint64_t source_ino,
                                 (destination.i_mode & ~0777u) |
                                 rinfs_posix_acl_wire_mode(
                                     acl, acl_value_size);
+                            mutation_started = 1;
                             result = rinfs_xattr_publish_buffer(
                                 destination_mount, destination_ino,
                                 &destination, destination_block);
                         }
                     } else if (acl_result == RINFS_ERR_NOENT) {
+                        mutation_started = 1;
                         result = rinfs_xattr_publish_buffer(
                             destination_mount, destination_ino,
                             &destination, destination_block);
@@ -12752,6 +12798,29 @@ int rinfs_xattr_copy(RinFS_Mount* source_mount, uint64_t source_ino,
 done:
     if (destination_block) rinfs_free(destination_block);
     if (source_block) rinfs_free(source_block);
+    if (same_volume) {
+        result = (int)(mutation_started
+            ? rinfs_volume_operation_scope_finish_mutation(
+                &destination_volume, result)
+            : rinfs_volume_operation_scope_finish(
+                &destination_volume, result));
+    } else if (source_volume_first) {
+        result = (int)(mutation_started
+            ? rinfs_volume_operation_scope_finish_mutation(
+                &destination_volume, result)
+            : rinfs_volume_operation_scope_finish(
+                &destination_volume, result));
+        result = (int)rinfs_volume_operation_scope_finish(
+            &source_volume, result);
+    } else {
+        result = (int)rinfs_volume_operation_scope_finish(
+            &source_volume, result);
+        result = (int)(mutation_started
+            ? rinfs_volume_operation_scope_finish_mutation(
+                &destination_volume, result)
+            : rinfs_volume_operation_scope_finish(
+                &destination_volume, result));
+    }
     {
         int release_error = rinfs_mount_operation_pair_scope_end(&operation);
         return release_error == RINFS_OK ? result : release_error;
