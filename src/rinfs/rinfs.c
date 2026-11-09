@@ -6651,23 +6651,35 @@ static int rinfs_page_cache_release_mapped_page_unscoped(
 int rinfs_page_cache_release_view(RinFS_Mount* mount,
                                   uintptr_t cache_token) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
     int error;
     if (!mount) return RINFS_ERR_INVAL;
     error = rinfs_mount_operation_scope_begin(mount, &operation);
     if (error != RINFS_OK) return error;
+    error = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (error != RINFS_OK)
+        return rinfs_mount_operation_scope_finish(&operation, error);
     error = rinfs_page_cache_release_view_unscoped(mount, cache_token);
+    error = (int)rinfs_volume_operation_scope_finish(
+        &volume_operation, error);
     return rinfs_mount_operation_scope_finish(&operation, error);
 }
 
 int rinfs_page_cache_release_mapped_page(RinFS_Mount* mount,
                                          uint64_t physical_address) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
     int error;
     if (!mount) return RINFS_ERR_NOENT;
     error = rinfs_mount_operation_scope_begin(mount, &operation);
     if (error != RINFS_OK) return error;
+    error = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (error != RINFS_OK)
+        return rinfs_mount_operation_scope_finish(&operation, error);
     error = rinfs_page_cache_release_mapped_page_unscoped(
         mount, physical_address);
+    error = (int)rinfs_volume_operation_scope_finish(
+        &volume_operation, error);
     return rinfs_mount_operation_scope_finish(&operation, error);
 }
 
@@ -6746,13 +6758,19 @@ static int rinfs_page_cache_mark_mapped_page_dirty_unscoped(
 int rinfs_page_cache_mark_mapped_page_dirty(RinFS_Mount* mount,
                                             uint64_t physical_address) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
     int error;
     if (!mount || !mount->page_cache || physical_address == 0u)
         return RINFS_ERR_NOENT;
     error = rinfs_mount_operation_scope_begin(mount, &operation);
     if (error != RINFS_OK) return error;
+    error = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (error != RINFS_OK)
+        return rinfs_mount_operation_scope_finish(&operation, error);
     error = rinfs_page_cache_mark_mapped_page_dirty_unscoped(
         mount, physical_address);
+    error = (int)rinfs_volume_operation_scope_finish(
+        &volume_operation, error);
     return rinfs_mount_operation_scope_finish(&operation, error);
 }
 
@@ -7302,6 +7320,9 @@ static int rinfs_page_cache_readahead(RinFS_Mount* mount, uint64_t inode_num,
     return RINFS_OK;
 }
 
+static int rinfs_page_cache_writeback_step_unscoped(
+    RinFS_Mount* mount, uint32_t max_entries, uint32_t* written_out);
+
 static int rinfs_page_cache_write(RinFS_Mount* mount, uint64_t inode_num,
                                   RinFS_Inode* inode, uint64_t page_index,
                                   uint64_t physical_block, int new_block,
@@ -7329,7 +7350,8 @@ static int rinfs_page_cache_write(RinFS_Mount* mount, uint64_t inode_num,
             new_block, 1, &entry);
         if (err != RINFS_ERR_PENDING)
             break;
-        err = rinfs_page_cache_writeback_step(mount, 8u, &written);
+        err = rinfs_page_cache_writeback_step_unscoped(
+            mount, 8u, &written);
         if (err != RINFS_OK)
             return err;
         if (written == 0u)
@@ -7843,12 +7865,18 @@ int rinfs_page_cache_apply_advice(RinFS_Mount* mount, uint64_t inode_num,
                                   uint64_t offset, uint64_t length,
                                   uint32_t advice) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
     int error;
     if (!mount || !mount->mounted) return RINFS_ERR_INVAL;
     error = rinfs_mount_operation_scope_begin(mount, &operation);
     if (error != RINFS_OK) return error;
+    error = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (error != RINFS_OK)
+        return rinfs_mount_operation_scope_finish(&operation, error);
     error = rinfs_page_cache_apply_advice_unscoped(
         mount, inode_num, offset, length, advice);
+    error = (int)rinfs_volume_operation_scope_finish(
+        &volume_operation, error);
     return rinfs_mount_operation_scope_finish(&operation, error);
 }
 
@@ -8058,20 +8086,27 @@ static int rinfs_page_cache_reclaim_unscoped(
 int rinfs_page_cache_reclaim(RinFS_Mount* mount, uint32_t max_entries,
                              uint32_t* reclaimed_out) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
     int error;
     if (reclaimed_out) *reclaimed_out = 0u;
     if (!mount || !mount->mounted || max_entries == 0u)
         return RINFS_ERR_INVAL;
     error = rinfs_mount_operation_scope_begin(mount, &operation);
     if (error != RINFS_OK) return error;
+    error = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (error != RINFS_OK)
+        return rinfs_mount_operation_scope_finish(&operation, error);
     error = rinfs_page_cache_reclaim_unscoped(
         mount, max_entries, reclaimed_out);
+    error = (int)rinfs_volume_operation_scope_finish(
+        &volume_operation, error);
     return rinfs_mount_operation_scope_finish(&operation, error);
 }
 
 int rinfs_page_cache_snapshot_v1(
     RinFS_Mount* mount, RinFS_PageCacheStatsV1* stats_out) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
     RinFS_PageCacheStatsV1 snapshot;
     RinFS_PageCache* cache;
     int error;
@@ -8080,6 +8115,9 @@ int rinfs_page_cache_snapshot_v1(
     if (!mount->mounted) return RINFS_ERR_NOT_SUPPORTED;
     error = rinfs_mount_operation_scope_begin(mount, &operation);
     if (error != RINFS_OK) return error;
+    error = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (error != RINFS_OK)
+        return rinfs_mount_operation_scope_finish(&operation, error);
     cache = mount->page_cache;
     if (!cache) {
         error = RINFS_ERR_NOT_SUPPORTED;
@@ -8130,6 +8168,8 @@ int rinfs_page_cache_snapshot_v1(
             error = rinfs_page_cache_unlock_status(cache, error);
         }
     }
+    error = (int)rinfs_volume_operation_scope_finish(
+        &volume_operation, error);
     error = rinfs_mount_operation_scope_finish(&operation, error);
     if (error != RINFS_OK) {
         rinfs_memset(stats_out, 0, sizeof(*stats_out));
@@ -8264,7 +8304,7 @@ static int rinfs_page_cache_set_pressure_unscoped(
     else if (pressure == RINFS_PAGE_CACHE_PRESSURE_OOM)
         writeback_budget = RINFS_PAGE_CACHE_CAPACITY;
     if (writeback_budget == 0u) return RINFS_OK;
-    writeback_error = rinfs_page_cache_writeback_step(
+    writeback_error = rinfs_page_cache_writeback_step_unscoped(
         mount, writeback_budget, &written);
     return writeback_error == RINFS_OK ? RINFS_OK : writeback_error;
 }
@@ -8272,26 +8312,38 @@ static int rinfs_page_cache_set_pressure_unscoped(
 int rinfs_page_cache_set_pressure(RinFS_Mount* mount,
                                   RinFS_PageCachePressure pressure) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
     int error;
     if (!mount || !mount->mounted || !mount->page_cache ||
         pressure > RINFS_PAGE_CACHE_PRESSURE_OOM)
         return RINFS_ERR_INVAL;
     error = rinfs_mount_operation_scope_begin(mount, &operation);
     if (error != RINFS_OK) return error;
+    error = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (error != RINFS_OK)
+        return rinfs_mount_operation_scope_finish(&operation, error);
     error = rinfs_page_cache_set_pressure_unscoped(mount, pressure);
+    error = (int)rinfs_volume_operation_scope_finish_mutation(
+        &volume_operation, error);
     return rinfs_mount_operation_scope_finish(&operation, error);
 }
 
 int rinfs_page_cache_set_pressure_deferred(
     RinFS_Mount* mount, RinFS_PageCachePressure pressure) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
     int error;
     if (!mount || !mount->mounted || !mount->page_cache ||
         pressure > RINFS_PAGE_CACHE_PRESSURE_OOM)
         return RINFS_ERR_INVAL;
     error = rinfs_mount_operation_scope_begin(mount, &operation);
     if (error != RINFS_OK) return error;
+    error = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (error != RINFS_OK)
+        return rinfs_mount_operation_scope_finish(&operation, error);
     error = rinfs_page_cache_update_pressure_unscoped(mount, pressure);
+    error = (int)rinfs_volume_operation_scope_finish(
+        &volume_operation, error);
     return rinfs_mount_operation_scope_finish(&operation, error);
 }
 
@@ -24866,6 +24918,7 @@ int rinfs_mmap_source_create(const RinFS_File* file,
                              uint64_t* reference_generation_out,
                              uint64_t* reference_cookie_out) {
     RinFS_CloseReferenceOperationLease operation;
+    RinFS_VolumeOperationScope volume_operation = {0};
     int result;
     int release_result;
     if (source_out) *source_out = NULL;
@@ -24875,9 +24928,15 @@ int rinfs_mmap_source_create(const RinFS_File* file,
     if (reference_cookie_out) *reference_cookie_out = 0u;
     result = rinfs_file_operation_begin(file, &operation);
     if (result != RINFS_OK) return result;
-    result = rinfs_mmap_source_create_core(
-        file, source_out, inode_out, size_out,
-        reference_generation_out, reference_cookie_out);
+    result = rinfs_volume_operation_scope_begin(
+        file->mount, &volume_operation);
+    if (result == RINFS_OK) {
+        result = rinfs_mmap_source_create_core(
+            file, source_out, inode_out, size_out,
+            reference_generation_out, reference_cookie_out);
+        result = (int)rinfs_volume_operation_scope_finish(
+            &volume_operation, result);
+    }
     release_result = rinfs_close_ref_end_operation(&operation);
     return release_result == RINFS_OK ? result : release_result;
 }
@@ -24955,6 +25014,75 @@ static int rinfs_mmap_source_copy_identity(
     rinfs_mmap_source_end_operation(
         source, reference_generation, reference_cookie);
     return err;
+}
+
+typedef struct {
+    RinFS_MmapSource* source;
+    RinFS_VolumeOperationScope volume_operation;
+    uint64_t reference_generation;
+    uint64_t reference_cookie;
+    uint32_t active;
+} RinFS_MmapSourceVolumeOperation;
+
+static int rinfs_mmap_source_volume_operation_begin(
+    RinFS_MmapSource* source, uint64_t reference_generation,
+    uint64_t reference_cookie, RinFS_MmapSourceVolumeOperation* operation) {
+    int error;
+    if (operation != NULL) rinfs_memset(operation, 0, sizeof(*operation));
+    if (source == NULL || operation == NULL) return RINFS_ERR_INVAL;
+    error = rinfs_mmap_source_begin_operation(
+        source, reference_generation, reference_cookie);
+    if (error != RINFS_OK) return error;
+    operation->source = source;
+    operation->reference_generation = reference_generation;
+    operation->reference_cookie = reference_cookie;
+    operation->active = 1u;
+    if (source->mount == NULL) {
+        error = RINFS_ERR_STALE;
+    } else {
+        error = rinfs_volume_operation_scope_begin(
+            source->mount, &operation->volume_operation);
+    }
+    if (error != RINFS_OK) {
+        rinfs_mmap_source_end_operation(
+            source, reference_generation, reference_cookie);
+        rinfs_memset(operation, 0, sizeof(*operation));
+    }
+    return error;
+}
+
+static int64_t rinfs_mmap_source_volume_operation_finish_scope(
+    RinFS_MmapSourceVolumeOperation* operation, int64_t operation_result,
+    int mutation) {
+    if (operation == NULL || operation->active != 1u ||
+        operation->source == NULL || (mutation != 0 && mutation != 1))
+        return RINFS_ERR_INVAL;
+    return mutation
+        ? rinfs_volume_operation_scope_finish_mutation(
+            &operation->volume_operation, operation_result)
+        : rinfs_volume_operation_scope_finish(
+            &operation->volume_operation, operation_result);
+}
+
+static int rinfs_mmap_source_volume_operation_end(
+    RinFS_MmapSourceVolumeOperation* operation) {
+    if (operation == NULL || operation->active != 1u ||
+        operation->source == NULL)
+        return RINFS_ERR_INVAL;
+    rinfs_mmap_source_end_operation(
+        operation->source, operation->reference_generation,
+        operation->reference_cookie);
+    rinfs_memset(operation, 0, sizeof(*operation));
+    return RINFS_OK;
+}
+
+static int64_t rinfs_mmap_source_volume_operation_finish(
+    RinFS_MmapSourceVolumeOperation* operation, int64_t operation_result,
+    int mutation) {
+    int64_t result = rinfs_mmap_source_volume_operation_finish_scope(
+        operation, operation_result, mutation);
+    int end_error = rinfs_mmap_source_volume_operation_end(operation);
+    return result == RINFS_OK && end_error != RINFS_OK ? end_error : result;
 }
 
 static int rinfs_mmap_source_acquire_inode(
@@ -25056,7 +25184,7 @@ static int rinfs_mmap_source_get_page_impl(RinFS_MmapSource* source,
                 err = rinfs_page_cache_release(identity.mount, entry);
                 entry = NULL;
                 if (err != RINFS_OK) {
-                    (void)rinfs_page_cache_release_mapped_page(
+                    (void)rinfs_page_cache_release_mapped_page_unscoped(
                         identity.mount, physical);
                     goto get_page_done;
                 }
@@ -25089,17 +25217,34 @@ int rinfs_mmap_source_get_page(RinFS_MmapSource* source,
                                uint64_t reference_cookie,
                                uint64_t page_index,
                                uint64_t* physical_out) {
+    RinFS_MmapSourceVolumeOperation operation = {0};
     int err;
     if (physical_out) *physical_out = 0u;
     if (!physical_out) return RINFS_ERR_INVAL;
-    err = rinfs_mmap_source_begin_operation(
-        source, reference_generation, reference_cookie);
+    err = rinfs_mmap_source_volume_operation_begin(
+        source, reference_generation, reference_cookie, &operation);
     if (err != RINFS_OK) return err;
     err = rinfs_mmap_source_get_page_impl(
         source, expected_inode, reference_generation, reference_cookie,
         page_index, physical_out);
-    rinfs_mmap_source_end_operation(
-        source, reference_generation, reference_cookie);
+    {
+        RinFS_Mount* mount = source->mount;
+        int64_t finish_error =
+            rinfs_mmap_source_volume_operation_finish_scope(
+                &operation, err, 0);
+        if (finish_error != RINFS_OK && *physical_out != 0u) {
+            int release_error = rinfs_page_cache_release_mapped_page_unscoped(
+                mount, *physical_out);
+            *physical_out = 0u;
+            if (release_error != RINFS_OK)
+                finish_error = release_error;
+        }
+        err = (int)finish_error;
+    }
+    {
+        int end_error = rinfs_mmap_source_volume_operation_end(&operation);
+        if (err == RINFS_OK && end_error != RINFS_OK) err = end_error;
+    }
     return err;
 }
 
@@ -25107,6 +25252,7 @@ int rinfs_mmap_source_page_is_resident(
     RinFS_MmapSource* source, uint64_t expected_inode,
     uint64_t reference_generation, uint64_t reference_cookie,
     uint64_t page_index, int* resident_out) {
+    RinFS_MmapSourceVolumeOperation operation = {0};
     RinFS_Mount* mount;
     RinFS_PageCache* cache;
     RinFS_Inode inode;
@@ -25126,8 +25272,8 @@ int rinfs_mmap_source_page_is_resident(
     if (!resident_out || expected_inode == 0u ||
         page_index > UINT64_MAX / RINFS_PAGE_CACHE_PAGE_SIZE)
         return RINFS_ERR_INVAL;
-    err = rinfs_mmap_source_begin_operation(
-        source, reference_generation, reference_cookie);
+    err = rinfs_mmap_source_volume_operation_begin(
+        source, reference_generation, reference_cookie, &operation);
     if (err != RINFS_OK) return err;
 
     mount = source->mount;
@@ -25209,15 +25355,16 @@ done:
         cleanup_error = rinfs_content_lease_release(
             mount, inode_num, inode_generation, lease_token, 0);
     }
-    rinfs_mmap_source_end_operation(
-        source, reference_generation, reference_cookie);
-    return rinfs_content_unlock_status(err, cleanup_error);
+    err = (int)rinfs_content_unlock_status(err, cleanup_error);
+    return (int)rinfs_mmap_source_volume_operation_finish(
+        &operation, err, 0);
 }
 
 int rinfs_mmap_source_cachestat_range(
     RinFS_MmapSource* source, uint64_t expected_inode,
     uint64_t reference_generation, uint64_t reference_cookie,
     uint64_t offset, uint64_t length, RinFS_CachestatV1* stats_out) {
+    RinFS_MmapSourceVolumeOperation operation = {0};
     RinFS_Mount* mount = NULL;
     RinFS_PageCache* cache;
     RinFS_Inode inode;
@@ -25236,8 +25383,8 @@ int rinfs_mmap_source_cachestat_range(
     if (stats_out) rinfs_memset(stats_out, 0, sizeof(*stats_out));
     if (!stats_out || expected_inode == 0u) return RINFS_ERR_INVAL;
     rinfs_memset(&stats, 0, sizeof(stats));
-    err = rinfs_mmap_source_begin_operation(
-        source, reference_generation, reference_cookie);
+    err = rinfs_mmap_source_volume_operation_begin(
+        source, reference_generation, reference_cookie, &operation);
     if (err != RINFS_OK) return err;
 
     mount = source->mount;
@@ -25384,8 +25531,8 @@ done:
             mount, inode_num, inode_generation, lease_token, 0);
     }
     err = (int)rinfs_content_unlock_status(err, cleanup_error);
-    rinfs_mmap_source_end_operation(
-        source, reference_generation, reference_cookie);
+    err = (int)rinfs_mmap_source_volume_operation_finish(
+        &operation, err, 0);
     if (err == RINFS_OK) *stats_out = stats;
     return err;
 }
@@ -25448,6 +25595,7 @@ int rinfs_mmap_source_get_page_view(RinFS_MmapSource* source,
                                     uint64_t reference_cookie,
                                     uint64_t page_index,
                                     RinFS_PageCacheView* view_out) {
+    RinFS_MmapSourceVolumeOperation operation = {0};
     int err;
     if (view_out) {
         view_out->data = NULL;
@@ -25455,14 +25603,34 @@ int rinfs_mmap_source_get_page_view(RinFS_MmapSource* source,
         view_out->cache_token = 0u;
     }
     if (!view_out) return RINFS_ERR_INVAL;
-    err = rinfs_mmap_source_begin_operation(
-        source, reference_generation, reference_cookie);
+    err = rinfs_mmap_source_volume_operation_begin(
+        source, reference_generation, reference_cookie, &operation);
     if (err != RINFS_OK) return err;
     err = rinfs_mmap_source_get_page_view_impl(
         source, expected_inode, reference_generation, reference_cookie,
         page_index, view_out);
-    rinfs_mmap_source_end_operation(
-        source, reference_generation, reference_cookie);
+    {
+        RinFS_Mount* mount = source->mount;
+        int64_t finish_error =
+            rinfs_mmap_source_volume_operation_finish_scope(
+                &operation, err, 0);
+        if (finish_error != RINFS_OK && view_out->cache_token != 0u) {
+            int release_error = rinfs_page_cache_release_view_unscoped(
+                mount, view_out->cache_token);
+            if (release_error != RINFS_OK)
+                finish_error = release_error;
+        }
+        err = (int)finish_error;
+    }
+    {
+        int end_error = rinfs_mmap_source_volume_operation_end(&operation);
+        if (err == RINFS_OK && end_error != RINFS_OK) err = end_error;
+    }
+    if (err != RINFS_OK) {
+        view_out->data = NULL;
+        view_out->physical_address = 0u;
+        view_out->cache_token = 0u;
+    }
     return err;
 }
 
@@ -25500,7 +25668,7 @@ static int rinfs_mmap_source_retain_page_impl(RinFS_MmapSource* source,
         } else {
             err = rinfs_page_cache_release(identity.mount, entry);
             if (err != RINFS_OK)
-                (void)rinfs_page_cache_release_mapped_page(
+                (void)rinfs_page_cache_release_mapped_page_unscoped(
                     identity.mount, physical_address);
         }
     }
@@ -25516,17 +25684,17 @@ int rinfs_mmap_source_retain_page(RinFS_MmapSource* source,
                                   uint64_t reference_cookie,
                                   uint64_t page_index,
                                   uint64_t physical_address) {
+    RinFS_MmapSourceVolumeOperation operation = {0};
     int err;
     if (physical_address == 0u) return RINFS_ERR_NOENT;
-    err = rinfs_mmap_source_begin_operation(
-        source, reference_generation, reference_cookie);
+    err = rinfs_mmap_source_volume_operation_begin(
+        source, reference_generation, reference_cookie, &operation);
     if (err != RINFS_OK) return err;
     err = rinfs_mmap_source_retain_page_impl(
         source, expected_inode, reference_generation, reference_cookie,
         page_index, physical_address);
-    rinfs_mmap_source_end_operation(
-        source, reference_generation, reference_cookie);
-    return err;
+    return (int)rinfs_mmap_source_volume_operation_finish(
+        &operation, err, 0);
 }
 
 enum {
@@ -25668,15 +25836,17 @@ int rinfs_mmap_source_numa_migration_begin(
     uint64_t reference_generation, uint64_t reference_cookie,
     uint64_t page_index, uint64_t old_physical,
     uint32_t* mapping_count_out) {
-    int err = rinfs_mmap_source_begin_operation(
-        source, reference_generation, reference_cookie);
+    RinFS_MmapSourceVolumeOperation operation = {0};
+    int err = rinfs_mmap_source_volume_operation_begin(
+        source, reference_generation, reference_cookie, &operation);
     if (err != RINFS_OK) return err;
     err = rinfs_mmap_source_numa_migration_impl(
         source, expected_inode, reference_generation, reference_cookie,
         page_index, old_physical, 0u, RINFS_NUMA_MIGRATION_BEGIN, 0,
         mapping_count_out);
-    rinfs_mmap_source_end_operation(
-        source, reference_generation, reference_cookie);
+    err = (int)rinfs_mmap_source_volume_operation_finish(
+        &operation, err, 0);
+    if (err != RINFS_OK && mapping_count_out) *mapping_count_out = 0u;
     return err;
 }
 
@@ -25685,15 +25855,17 @@ int rinfs_mmap_source_numa_migration_query(
     uint64_t reference_generation, uint64_t reference_cookie,
     uint64_t page_index, uint64_t old_physical,
     uint32_t* mapping_count_out) {
-    int err = rinfs_mmap_source_begin_operation(
-        source, reference_generation, reference_cookie);
+    RinFS_MmapSourceVolumeOperation operation = {0};
+    int err = rinfs_mmap_source_volume_operation_begin(
+        source, reference_generation, reference_cookie, &operation);
     if (err != RINFS_OK) return err;
     err = rinfs_mmap_source_numa_migration_impl(
         source, expected_inode, reference_generation, reference_cookie,
         page_index, old_physical, 0u, RINFS_NUMA_MIGRATION_QUERY, 0,
         mapping_count_out);
-    rinfs_mmap_source_end_operation(
-        source, reference_generation, reference_cookie);
+    err = (int)rinfs_mmap_source_volume_operation_finish(
+        &operation, err, 0);
+    if (err != RINFS_OK && mapping_count_out) *mapping_count_out = 0u;
     return err;
 }
 
@@ -25704,15 +25876,15 @@ int rinfs_mmap_source_numa_migration_finish(
     uint64_t new_physical, int commit, int retire_old) {
     int operation = commit ? RINFS_NUMA_MIGRATION_COMMIT
                            : RINFS_NUMA_MIGRATION_ABORT;
-    int err = rinfs_mmap_source_begin_operation(
-        source, reference_generation, reference_cookie);
+    RinFS_MmapSourceVolumeOperation volume_operation = {0};
+    int err = rinfs_mmap_source_volume_operation_begin(
+        source, reference_generation, reference_cookie, &volume_operation);
     if (err != RINFS_OK) return err;
     err = rinfs_mmap_source_numa_migration_impl(
         source, expected_inode, reference_generation, reference_cookie,
         page_index, old_physical, new_physical, operation, retire_old, NULL);
-    rinfs_mmap_source_end_operation(
-        source, reference_generation, reference_cookie);
-    return err;
+    return (int)rinfs_mmap_source_volume_operation_finish(
+        &volume_operation, err, 0);
 }
 
 /* mmap-source reads use a synthetic RinFS_File protected by the mmap source's
@@ -25785,17 +25957,17 @@ int64_t rinfs_mmap_source_read(RinFS_MmapSource* source,
                                uint64_t reference_cookie,
                                uint64_t offset, void* output,
                                uint32_t size) {
+    RinFS_MmapSourceVolumeOperation operation = {0};
     int err;
     int64_t result;
-    err = rinfs_mmap_source_begin_operation(
-        source, reference_generation, reference_cookie);
+    err = rinfs_mmap_source_volume_operation_begin(
+        source, reference_generation, reference_cookie, &operation);
     if (err != RINFS_OK) return err;
     result = rinfs_mmap_source_read_impl(
         source, expected_inode, reference_generation, reference_cookie,
         offset, output, size);
-    rinfs_mmap_source_end_operation(
-        source, reference_generation, reference_cookie);
-    return result;
+    return rinfs_mmap_source_volume_operation_finish(
+        &operation, result, 0);
 }
 
 static int rinfs_mmap_source_size_impl(
@@ -25847,18 +26019,20 @@ int rinfs_mmap_source_size(RinFS_MmapSource* source,
                            uint64_t reference_generation,
                            uint64_t reference_cookie,
                            uint64_t* size_out) {
+    RinFS_MmapSourceVolumeOperation operation = {0};
     int result;
     if (size_out) *size_out = 0u;
     if (!source || !size_out || expected_inode == 0u)
         return RINFS_ERR_INVAL;
-    result = rinfs_mmap_source_begin_operation(
-        source, reference_generation, reference_cookie);
+    result = rinfs_mmap_source_volume_operation_begin(
+        source, reference_generation, reference_cookie, &operation);
     if (result != RINFS_OK) return result;
     result = rinfs_mmap_source_size_impl(
         source, expected_inode, reference_generation, reference_cookie,
         size_out);
-    rinfs_mmap_source_end_operation(
-        source, reference_generation, reference_cookie);
+    result = (int)rinfs_mmap_source_volume_operation_finish(
+        &operation, result, 0);
+    if (result != RINFS_OK) *size_out = 0u;
     return result;
 }
 
@@ -25925,30 +26099,19 @@ int rinfs_mmap_source_sync_range(RinFS_MmapSource* source,
                                 uint64_t reference_cookie,
                                 uint64_t first_page,
                                 uint64_t page_count) {
-    RinFS_VolumeOperationScope volume_operation = {0};
+    RinFS_MmapSourceVolumeOperation operation = {0};
     int err;
     if (!source || expected_inode == 0u || page_count == 0u ||
         first_page > UINT64_MAX - page_count)
         return RINFS_ERR_INVAL;
-    err = rinfs_mmap_source_begin_operation(
-        source, reference_generation, reference_cookie);
+    err = rinfs_mmap_source_volume_operation_begin(
+        source, reference_generation, reference_cookie, &operation);
     if (err != RINFS_OK) return err;
-    if (!source->mount) {
-        err = RINFS_ERR_STALE;
-    } else {
-        err = rinfs_volume_operation_scope_begin(
-            source->mount, &volume_operation);
-        if (err == RINFS_OK) {
-            err = rinfs_mmap_source_sync_range_impl(
-                source, expected_inode, reference_generation,
-                reference_cookie, first_page, page_count);
-            err = (int)rinfs_volume_operation_scope_finish_mutation(
-                &volume_operation, err);
-        }
-    }
-    rinfs_mmap_source_end_operation(
-        source, reference_generation, reference_cookie);
-    return err;
+    err = rinfs_mmap_source_sync_range_impl(
+        source, expected_inode, reference_generation, reference_cookie,
+        first_page, page_count);
+    return (int)rinfs_mmap_source_volume_operation_finish(
+        &operation, err, 1);
 }
 
 static int rinfs_mmap_source_invalidate_range_impl(
@@ -26057,19 +26220,29 @@ int rinfs_mmap_source_invalidate_range(
     RinFS_MmapSource* source, uint64_t expected_inode,
     uint64_t reference_generation, uint64_t reference_cookie,
     uint64_t first_page, uint64_t page_count) {
+    RinFS_MmapSourceVolumeOperation operation = {0};
     int err;
     if (!source || expected_inode == 0u || page_count == 0u ||
         first_page > UINT64_MAX - page_count)
         return RINFS_ERR_INVAL;
-    err = rinfs_mmap_source_begin_operation(
-        source, reference_generation, reference_cookie);
+    err = rinfs_mmap_source_volume_operation_begin(
+        source, reference_generation, reference_cookie, &operation);
     if (err != RINFS_OK) return err;
     err = rinfs_mmap_source_invalidate_range_impl(
         source, expected_inode, reference_generation, reference_cookie,
         first_page, page_count);
-    rinfs_mmap_source_end_operation(
-        source, reference_generation, reference_cookie);
-    return err;
+    return (int)rinfs_mmap_source_volume_operation_finish(
+        &operation, err, 0);
+}
+
+static int64_t rinfs_mmap_source_release_scope_finish(
+    RinFS_VolumeOperationScope* volume_operation,
+    RinFS_MountOperationScope* mount_operation, int64_t operation_result) {
+    int64_t result = rinfs_volume_operation_scope_finish_mutation(
+        volume_operation, operation_result);
+    int mount_error = rinfs_mount_operation_scope_end(mount_operation);
+    return result == RINFS_OK && mount_error != RINFS_OK
+        ? mount_error : result;
 }
 
 int rinfs_mmap_source_release_ex(RinFS_MmapSource* source,
@@ -26078,6 +26251,7 @@ int rinfs_mmap_source_release_ex(RinFS_MmapSource* source,
                                 int* source_consumed_out) {
     RinFS_Mount* mount;
     RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
     uint64_t inode_num;
     uint64_t pin_token;
     uint32_t inode_generation;
@@ -26107,6 +26281,15 @@ int rinfs_mmap_source_release_ex(RinFS_MmapSource* source,
         }
         return err;
     }
+    err = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (err != RINFS_OK) {
+        if (!pin_released) {
+            rinfs_mmap_source_cancel_retire(
+                source, reference_generation, reference_cookie);
+        }
+        retire_result = rinfs_mount_operation_scope_end(&operation);
+        return retire_result == RINFS_OK ? err : retire_result;
+    }
     if (!pin_released) {
         err = rinfs_content_pin_release(
             mount, inode_num, inode_generation, pin_token, &reclaim,
@@ -26116,14 +26299,14 @@ int rinfs_mmap_source_release_ex(RinFS_MmapSource* source,
         if (err != RINFS_OK) {
             rinfs_mmap_source_cancel_retire(
                 source, reference_generation, reference_cookie);
-            retire_result = rinfs_mount_operation_scope_end(&operation);
-            return retire_result == RINFS_OK ? err : retire_result;
+            return (int)rinfs_mmap_source_release_scope_finish(
+                &volume_operation, &operation, err);
         }
         err = rinfs_mmap_source_mark_pin_released(
             source, reference_generation, reference_cookie);
         if (err != RINFS_OK) {
-            retire_result = rinfs_mount_operation_scope_end(&operation);
-            return retire_result == RINFS_OK ? err : retire_result;
+            return (int)rinfs_mmap_source_release_scope_finish(
+                &volume_operation, &operation, err);
         }
     } else {
         reclaim = 0;
@@ -26134,13 +26317,13 @@ int rinfs_mmap_source_release_ex(RinFS_MmapSource* source,
     retire_result = rinfs_mmap_source_finish_retire(
         source, reference_generation, reference_cookie);
     if (retire_result != RINFS_OK) {
-        int scope_error = rinfs_mount_operation_scope_end(&operation);
-        return scope_error == RINFS_OK ? retire_result : scope_error;
+        return (int)rinfs_mmap_source_release_scope_finish(
+            &volume_operation, &operation, retire_result);
     }
     rinfs_free(source);
     *source_consumed_out = 1;
-    retire_result = rinfs_mount_operation_scope_end(&operation);
-    return retire_result == RINFS_OK ? err : retire_result;
+    return (int)rinfs_mmap_source_release_scope_finish(
+        &volume_operation, &operation, err);
 }
 
 int rinfs_mmap_source_release(RinFS_MmapSource* source,
