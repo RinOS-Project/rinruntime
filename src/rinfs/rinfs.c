@@ -22273,6 +22273,7 @@ int rinfs_unmount(RinFS_Mount* mount) {
 
 int rinfs_mount_set_device_flags(RinFS_Mount* mount, uint32_t device_flags) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
     uint32_t index;
     const uint32_t supported = RINFS_DEVICE_FLAG_REMOVABLE |
                                RINFS_DEVICE_FLAG_SLOW |
@@ -22282,12 +22283,14 @@ int rinfs_mount_set_device_flags(RinFS_Mount* mount, uint32_t device_flags) {
         return RINFS_ERR_INVAL;
     error = rinfs_mount_operation_scope_begin(mount, &operation);
     if (error != RINFS_OK) return error;
+    error = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (error != RINFS_OK)
+        return rinfs_mount_operation_scope_finish(&operation, error);
 
     if (mount->page_cache) {
         error = rinfs_page_cache_lock(mount->page_cache);
         if (error != RINFS_OK) {
-            int release_error = rinfs_mount_operation_scope_end(&operation);
-            return release_error == RINFS_OK ? error : release_error;
+            goto done;
         }
     }
     mount->device_flags = device_flags;
@@ -22314,6 +22317,9 @@ int rinfs_mount_set_device_flags(RinFS_Mount* mount, uint32_t device_flags) {
             mount->page_cache->readahead_limit_pages = 2u;
         error = rinfs_page_cache_unlock_status(mount->page_cache, RINFS_OK);
     }
+done:
+    error = (int)rinfs_volume_operation_scope_finish(
+        &volume_operation, error);
     {
         int release_error = rinfs_mount_operation_scope_end(&operation);
         return release_error == RINFS_OK ? error : release_error;
@@ -22322,12 +22328,18 @@ int rinfs_mount_set_device_flags(RinFS_Mount* mount, uint32_t device_flags) {
 
 int rinfs_mount_set_epoch(RinFS_Mount* mount, uint64_t mount_epoch) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
     int err;
     if (!mount) return RINFS_ERR_INVAL;
     err = rinfs_mount_operation_scope_begin(mount, &operation);
     if (err != RINFS_OK) return err;
+    err = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (err != RINFS_OK)
+        return rinfs_mount_operation_scope_finish(&operation, err);
     err = rinfs_inode_cache_invalidate(mount, 0u);
     if (err == RINFS_OK) mount->mount_epoch = mount_epoch;
+    err = (int)rinfs_volume_operation_scope_finish(
+        &volume_operation, err);
     {
         int release_error = rinfs_mount_operation_scope_end(&operation);
         return release_error == RINFS_OK ? err : release_error;
@@ -24712,6 +24724,7 @@ static int rinfs_content_snapshot_begin_unscoped(
 int rinfs_content_snapshot_begin(RinFS_Mount* mount, uint64_t ino,
                                  RinFS_ContentSnapshot* snapshot) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
     int error;
     if (!mount || !snapshot || !mount->mounted || ino == 0u ||
         ino > mount->sb.s_inode_count)
@@ -24719,13 +24732,28 @@ int rinfs_content_snapshot_begin(RinFS_Mount* mount, uint64_t ino,
     rinfs_memset(snapshot, 0, sizeof(*snapshot));
     error = rinfs_mount_operation_scope_begin(mount, &operation);
     if (error != RINFS_OK) return error;
+    error = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (error != RINFS_OK)
+        return rinfs_mount_operation_scope_finish(&operation, error);
     error = rinfs_content_snapshot_begin_unscoped(mount, ino, snapshot);
+    error = (int)rinfs_volume_operation_scope_finish(
+        &volume_operation, error);
+    if (error != RINFS_OK && snapshot->active != 0u) {
+        int released = 0;
+        int cleanup_error = rinfs_content_lease_release_ex(
+            snapshot->mount, snapshot->inode_num,
+            snapshot->inode_generation, snapshot->lease_generation,
+            0, &released, 0u, 0);
+        if (released) rinfs_memset(snapshot, 0, sizeof(*snapshot));
+        if (cleanup_error != RINFS_OK) error = cleanup_error;
+    }
     return rinfs_mount_operation_scope_finish(&operation, error);
 }
 
 int rinfs_content_snapshot_read_exact(RinFS_ContentSnapshot* snapshot,
                                       void* output, uint64_t size) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
     uint8_t* destination = (uint8_t*)output;
     uint8_t* bounce = NULL;
     uint64_t position = 0u;
@@ -24737,6 +24765,10 @@ int rinfs_content_snapshot_read_exact(RinFS_ContentSnapshot* snapshot,
     if (size != snapshot->inode.i_size) return RINFS_ERR_INVAL;
     err = rinfs_mount_operation_scope_begin(snapshot->mount, &operation);
     if (err != RINFS_OK) return err;
+    err = rinfs_volume_operation_scope_begin(
+        snapshot->mount, &volume_operation);
+    if (err != RINFS_OK)
+        return rinfs_mount_operation_scope_finish(&operation, err);
     block_size = snapshot->mount->sb.s_block_size;
     while (position < size) {
         uint64_t physical = 0u;
@@ -24805,11 +24837,14 @@ int rinfs_content_snapshot_read_exact(RinFS_ContentSnapshot* snapshot,
         }
         position += chunk;
     }
+    err = (int)rinfs_volume_operation_scope_finish(
+        &volume_operation, err);
     return rinfs_mount_operation_scope_finish(&operation, err);
 }
 
 int rinfs_content_snapshot_revalidate(RinFS_ContentSnapshot* snapshot) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
     RinFS_Inode current;
     int err;
     if (!snapshot || snapshot->active != RINFS_CONTENT_SNAPSHOT_ACTIVE ||
@@ -24817,16 +24852,23 @@ int rinfs_content_snapshot_revalidate(RinFS_ContentSnapshot* snapshot) {
         return RINFS_ERR_INVAL;
     err = rinfs_mount_operation_scope_begin(snapshot->mount, &operation);
     if (err != RINFS_OK) return err;
+    err = rinfs_volume_operation_scope_begin(
+        snapshot->mount, &volume_operation);
+    if (err != RINFS_OK)
+        return rinfs_mount_operation_scope_finish(&operation, err);
     err = rinfs_inode_read_internal(snapshot->mount, snapshot->inode_num, &current);
     if (err == RINFS_OK &&
         !rinfs_content_inode_equal(snapshot->mount, &snapshot->inode,
                                    &current))
         err = RINFS_ERR_STALE;
+    err = (int)rinfs_volume_operation_scope_finish(
+        &volume_operation, err);
     return rinfs_mount_operation_scope_finish(&operation, err);
 }
 
 int rinfs_content_snapshot_end(RinFS_ContentSnapshot* snapshot) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
     int released = 0;
     int err;
     if (!snapshot || !snapshot->active) return RINFS_OK;
@@ -24835,10 +24877,16 @@ int rinfs_content_snapshot_end(RinFS_ContentSnapshot* snapshot) {
         return RINFS_ERR_CORRUPT;
     err = rinfs_mount_operation_scope_begin(snapshot->mount, &operation);
     if (err != RINFS_OK) return err;
+    err = rinfs_volume_operation_scope_begin(
+        snapshot->mount, &volume_operation);
+    if (err != RINFS_OK)
+        return rinfs_mount_operation_scope_finish(&operation, err);
     err = rinfs_content_lease_release_ex(
         snapshot->mount, snapshot->inode_num, snapshot->inode_generation,
         snapshot->lease_generation, 0, &released, 0u, 0);
     if (released) rinfs_memset(snapshot, 0, sizeof(*snapshot));
+    err = (int)rinfs_volume_operation_scope_finish(
+        &volume_operation, err);
     return rinfs_mount_operation_scope_finish(&operation, err);
 }
 
