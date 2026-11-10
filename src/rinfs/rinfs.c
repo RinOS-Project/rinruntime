@@ -1881,6 +1881,9 @@ static int rinfs_inode_write_unscoped(RinFS_Mount* mount, uint64_t ino,
                                       const RinFS_Inode* inode);
 static int rinfs_inode_write_internal(RinFS_Mount* mount, uint64_t ino,
                                       const RinFS_Inode* inode);
+static int rinfs_inode_write_tracked(RinFS_Mount* mount, uint64_t ino,
+                                     const RinFS_Inode* inode,
+                                     int tracking_mode);
 static int rinfs_sync_internal(RinFS_Mount* mount);
 static int rinfs_path_lookup_unscoped(RinFS_Mount* mount, const char* path,
                                       uint64_t* ino, RinFS_Inode* inode);
@@ -13639,9 +13642,9 @@ static int rinfs_inode_read_cached_unscoped(
  * monotonic version/poison across stale metadata writers; 2 atomically clears
  * only a transient poison after matching generation+version; 3 merges only
  * atime into the current inode so a stale file handle cannot replace content. */
-static int rinfs_inode_write_internal(RinFS_Mount* mount, uint64_t ino,
-                                      const RinFS_Inode* inode,
-                                      int tracking_mode) {
+static int rinfs_inode_write_tracked(RinFS_Mount* mount, uint64_t ino,
+                                     const RinFS_Inode* inode,
+                                     int tracking_mode) {
     if (!mount || !mount->mounted || !inode) return RINFS_ERR_INVAL;
     if (mount->readonly) return RINFS_ERR_ROFS;
     if (ino == 0 || ino > mount->sb.s_inode_count) return RINFS_ERR_INVAL;
@@ -13828,7 +13831,7 @@ static int rinfs_inode_write_unscoped(RinFS_Mount* mount, uint64_t ino,
     }
     int err = rinfs_mount_prepare_write(mount);
     if (err != RINFS_OK) return err;
-    return rinfs_inode_write_internal(mount, ino, inode, 1);
+    return rinfs_inode_write_tracked(mount, ino, inode, 1);
 }
 
 /* Content mutations already hold the inode writer lease and have published
@@ -13836,7 +13839,7 @@ static int rinfs_inode_write_unscoped(RinFS_Mount* mount, uint64_t ino,
  * the byte-stream block map/size while retaining that monotonic proof. */
 static int rinfs_inode_write_content(RinFS_Mount* mount, uint64_t ino,
                                      const RinFS_Inode* inode) {
-    return rinfs_inode_write_internal(mount, ino, inode, 4);
+    return rinfs_inode_write_tracked(mount, ino, inode, 4);
 }
 
 static int rinfs_inode_content_tracking_unscoped(
@@ -14058,8 +14061,8 @@ static int rinfs_content_mutation_finalize(
         mutation->inode = verify;
         return RINFS_OK;
     }
-    err = rinfs_inode_write_internal(mutation->mount, mutation->inode_num,
-                                     &verify, 2);
+    err = rinfs_inode_write_tracked(mutation->mount, mutation->inode_num,
+                                    &verify, 2);
     if (err == RINFS_OK) err = disk_flush(mutation->mount);
     if (err == RINFS_OK)
         err = rinfs_inode_read_internal(mutation->mount, mutation->inode_num, &verify);
@@ -14749,7 +14752,7 @@ static int rinfs_inode_alloc_unscoped(RinFS_Mount* mount, uint64_t* ino) {
                         prepared.i_generation = previous.i_generation + 1u;
                         if (rinfs_mount_has_content_versions(mount))
                             rinfs_inode_content_version_set_raw(&prepared, 1u);
-                        err = rinfs_inode_write_internal(
+                        err = rinfs_inode_write_tracked(
                             mount, inode_num, &prepared, 0);
                         if (err == RINFS_OK) err = disk_flush(mount);
                         if (err == RINFS_OK)
@@ -14889,7 +14892,7 @@ static int rinfs_inode_free_under_lease(RinFS_Mount* mount, uint64_t ino,
         rinfs_free(bitmap);
         return err;
     }
-    err = rinfs_inode_write_internal(mount, ino, &cleared_inode, 0);
+    err = rinfs_inode_write_tracked(mount, ino, &cleared_inode, 0);
     if (err == RINFS_OK) err = disk_flush(mount);
     if (err == RINFS_OK) err = rinfs_inode_read_internal(mount, ino, &verify);
     if (err != RINFS_OK ||
@@ -27275,6 +27278,73 @@ int rinfs_fsync(RinFS_File* file) {
     return release_result == RINFS_OK ? result : release_result;
 }
 
+int rinfs_fdatasync(RinFS_File* file) {
+    RinFS_CloseReferenceOperationLease operation;
+    RinFS_VolumeOperationScope volume_operation = {0};
+    RinFS_ContentLeaseNode* content_lease = NULL;
+    RinFS_Inode inode;
+    uint64_t content_lease_token = 0u;
+    uint64_t content_version;
+    int result;
+    int content_release_result;
+    int operation_release_result;
+
+    result = rinfs_file_operation_begin(file, &operation);
+    if (result != RINFS_OK) return result;
+    if (file->mount->readonly &&
+        rinfs_mount_sticky_readonly(file->mount)) {
+        operation_release_result = rinfs_close_ref_end_operation(&operation);
+        return operation_release_result == RINFS_OK
+            ? RINFS_OK : operation_release_result;
+    }
+    result = rinfs_volume_operation_scope_begin(
+        file->mount, &volume_operation);
+    if (result != RINFS_OK) goto fdatasync_finish;
+    if (file->inode_num == 0u || file->inode.i_generation == 0u) {
+        result = RINFS_ERR_STALE;
+        goto fdatasync_finish;
+    }
+
+    /* Content mutation holds the exclusive lease through inode publication
+     * and its metadata barrier. Hold a shared lease while flushing this
+     * generation's page-cache data and the device cache, so a concurrent
+     * write cannot move the durability boundary past the sync. */
+    result = rinfs_content_lease_acquire(
+        file->mount, file->inode_num, file->inode.i_generation, 0,
+        &content_lease, &content_lease_token);
+    if (result != RINFS_OK) goto fdatasync_finish;
+    result = rinfs_inode_read_internal(file->mount, file->inode_num, &inode);
+    if (result != RINFS_OK) goto fdatasync_release_content;
+    if (inode.i_generation != file->inode.i_generation) {
+        result = RINFS_ERR_STALE;
+        goto fdatasync_release_content;
+    }
+    if ((inode.i_mode >> 12u) != RINFS_FT_REG) {
+        result = RINFS_ERR_NOT_SUPPORTED;
+        goto fdatasync_release_content;
+    }
+
+    content_version = rinfs_mount_has_content_versions(file->mount)
+        ? rinfs_inode_content_version_raw(&inode) : 0u;
+    result = rinfs_page_cache_sync(
+        file->mount, file->inode_num, inode.i_generation, content_version,
+        0u, 0u, 0u);
+    if (result == RINFS_OK) result = disk_flush(file->mount);
+
+fdatasync_release_content:
+    content_release_result = rinfs_content_lease_release(
+        file->mount, file->inode_num, file->inode.i_generation,
+        content_lease_token, 0);
+    if (content_release_result != RINFS_OK)
+        result = content_release_result;
+fdatasync_finish:
+    result = (int)rinfs_volume_operation_scope_finish(
+        &volume_operation, result);
+    operation_release_result = rinfs_close_ref_end_operation(&operation);
+    return operation_release_result == RINFS_OK
+        ? result : operation_release_result;
+}
+
 int rinfs_sync_file_range(RinFS_File* file, uint64_t offset,
                           uint64_t length, uint32_t flags) {
     RinFS_CloseReferenceOperationLease operation;
@@ -27663,7 +27733,7 @@ static int64_t rinfs_read_unleased(
             candidate.i_atime = now;
             rinfs_inode_time_metadata_mark(&candidate,
                                            RINFS_INODE_TIME_ACCESS);
-            int atime_err = rinfs_inode_write_internal(
+            int atime_err = rinfs_inode_write_tracked(
                 mount, file->inode_num, &candidate, 3);
             if (atime_err == RINFS_OK) {
                 file->inode = candidate;

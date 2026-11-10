@@ -1824,6 +1824,9 @@ int64_t rinfs_tell(RinFS_File* file);
  * file description's current position. */
 int rinfs_truncate(RinFS_File* file, uint64_t size);
 int rinfs_fsync(RinFS_File* file);
+/* Flush this file's cached data pages and the device write cache without
+ * rewriting filesystem-wide metadata such as the superblock. */
+int rinfs_fdatasync(RinFS_File* file);
 /* Linux sync_file_range data-only range controls. A zero length extends
  * through EOF. WRITE performs synchronous range writeback; WAIT_BEFORE waits
  * for matching in-flight writeback without starting new I/O, and WAIT_AFTER
