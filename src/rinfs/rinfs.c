@@ -29281,7 +29281,10 @@ static uint32_t rinfs_inherited_gid(const RinFS_Inode* parent_inode,
 
 static uint16_t rinfs_inherited_directory_mode(
     const RinFS_Inode* parent_inode, uint16_t requested_mode) {
-    uint16_t mode = (uint16_t)(requested_mode & 0777u);
+    /* Preserve the requested sticky bit.  It controls deletion semantics for
+     * shared directories such as /tmp; setgid remains inherited from the
+     * parent so callers cannot override the directory's group policy. */
+    uint16_t mode = (uint16_t)(requested_mode & 01777u);
     if (parent_inode && (parent_inode->i_mode & 02000u) != 0u)
         mode |= 02000u;
     return mode;
