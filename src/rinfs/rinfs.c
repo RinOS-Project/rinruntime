@@ -34,6 +34,7 @@ static void rinfs_exec_mount_lifecycle_end(RinFS_Mount* mount,
 #define RINFS_FORK_HOOK_CAPACITY 8u
 typedef struct RinFS_RestoreInternalScope {
     uint32_t active;
+    uint32_t recovery_scope;
     RinFS_Mount* mount;
     uint64_t process_id;
     struct RinFS_RestoreInternalScope* previous;
@@ -67,9 +68,13 @@ static void rinfs_restore_internal_scope_leave(
     RinFS_RestoreInternalScope* scope);
 #if !defined(RIN_KERNEL)
 static int rinfs_restore_internal_scope_allows(const RinFS_Mount* mount);
+static int rinfs_restore_internal_recovery_scope_allows(
+    const RinFS_Mount* mount);
 #endif
 static uint64_t rinfs_restore_current_process_id(void);
 static int rinfs_restore_operation_gate_check(RinFS_Mount* mount);
+static int rinfs_restore_internal_recovery_scope_enter(
+    RinFS_Mount* mount, RinFS_RestoreInternalScope* scope);
 static int rinfs_inode_read_cached_unscoped(
     RinFS_Mount* mount, uint64_t ino, RinFS_Inode* inode);
 static int rinfs_mount_operation_scope_begin(
@@ -1858,6 +1863,41 @@ typedef struct {
 
 static int rinfs_check_inode_type(uint16_t mode);
 static int rinfs_inode_cache_invalidate(RinFS_Mount* mount, uint64_t ino);
+static int rinfs_block_read_unscoped(RinFS_Mount* mount, uint64_t block,
+                                     void* buf);
+static int rinfs_block_read_internal(RinFS_Mount* mount, uint64_t block,
+                                     void* buf);
+static int rinfs_block_write_unscoped(RinFS_Mount* mount, uint64_t block,
+                                      const void* buf);
+static int rinfs_block_alloc_unscoped(RinFS_Mount* mount, uint64_t* block);
+static int rinfs_block_alloc_internal(RinFS_Mount* mount, uint64_t* block);
+static int rinfs_block_free_unscoped(RinFS_Mount* mount, uint64_t block);
+static int rinfs_block_free_internal(RinFS_Mount* mount, uint64_t block);
+static int rinfs_inode_read_unscoped(RinFS_Mount* mount, uint64_t ino,
+                                     RinFS_Inode* inode);
+static int rinfs_inode_read_internal(RinFS_Mount* mount, uint64_t ino,
+                                     RinFS_Inode* inode);
+static int rinfs_inode_write_unscoped(RinFS_Mount* mount, uint64_t ino,
+                                      const RinFS_Inode* inode);
+static int rinfs_inode_write_internal(RinFS_Mount* mount, uint64_t ino,
+                                      const RinFS_Inode* inode);
+static int rinfs_inode_write_tracked(RinFS_Mount* mount, uint64_t ino,
+                                     const RinFS_Inode* inode,
+                                     int tracking_mode);
+static int rinfs_sync_internal(RinFS_Mount* mount);
+static int rinfs_path_lookup_unscoped(RinFS_Mount* mount, const char* path,
+                                      uint64_t* ino, RinFS_Inode* inode);
+static int rinfs_delete_on_close_reap_unscoped(RinFS_Mount* mount);
+static int rinfs_unlink_entry_expected_unscoped(
+    RinFS_Mount* mount, uint64_t parent_ino, uint32_t parent_generation,
+    const char* name, uint64_t expected_inode, uint32_t expected_generation);
+static int rinfs_rmdir_entry_expected_unscoped(
+    RinFS_Mount* mount, uint64_t parent_ino, uint32_t parent_generation,
+    const char* name, uint64_t expected_inode, uint32_t expected_generation);
+static int rinfs_inode_alloc_unscoped(RinFS_Mount* mount, uint64_t* ino);
+static int rinfs_inode_alloc_internal(RinFS_Mount* mount, uint64_t* ino);
+static int rinfs_inode_free_unscoped(RinFS_Mount* mount, uint64_t ino);
+static int rinfs_inode_free_internal(RinFS_Mount* mount, uint64_t ino);
 static RinFS_ContentLeaseNode* rinfs_content_lease_find(
     RinFS_Mount* mount, uint64_t ino, uint32_t inode_generation);
 static int rinfs_shared_owner_reap_locked(RinFS_Mount* mount);
@@ -1952,6 +1992,568 @@ static void rinfs_spin_lock(volatile uint32_t* lock) {
 static void rinfs_spin_unlock(volatile uint32_t* lock) {
     __atomic_store_n(lock, 0u, __ATOMIC_RELEASE);
     rinfs_spin_preempt_leave();
+}
+
+/* Quota accounting scans the whole inode table before each reservation. Two
+ * independently mounted views of one volume therefore need one reservation
+ * gate; the per-mount lock cannot serialize their snapshots. Active operations
+ * pin a slot. Idle slots retain their volume key/generation for cache
+ * coherence and may be reassigned when a new volume needs registry space. */
+#define RINFS_QUOTA_VOLUME_LOCK_CAPACITY 128u
+typedef struct RinFS_QuotaVolumeLock {
+    int dev_id;
+    uint64_t dev_offset;
+    uint64_t cache_generation;
+    uint32_t users;
+    uint32_t initialized;
+    uint32_t restore_barrier_active;
+    uint32_t restore_recovery_active;
+    RinFS_Mount* restore_owner_mount;
+    uint64_t restore_owner_mount_epoch;
+    uint64_t restore_owner_process_id;
+    volatile uint32_t lock_word;
+    RinFS_Mount* owner_mount;
+} RinFS_QuotaVolumeLock;
+
+static int rinfs_quota_volume_lock_release(
+    RinFS_Mount* mount, RinFS_QuotaVolumeLock* entry);
+
+static int rinfs_quota_volume_restore_state_valid(
+    const RinFS_QuotaVolumeLock* entry) {
+    if (!entry || entry->restore_barrier_active > 1u ||
+        entry->restore_recovery_active > 1u)
+        return 0;
+    if (entry->restore_barrier_active == 0u)
+        return entry->restore_recovery_active == 0u &&
+               entry->restore_owner_mount == NULL &&
+               entry->restore_owner_mount_epoch == 0u &&
+               entry->restore_owner_process_id == 0u;
+    return entry->restore_owner_mount != NULL &&
+           entry->restore_owner_mount_epoch != 0u &&
+           entry->restore_owner_process_id != 0u && entry->users != 0u;
+}
+
+static int rinfs_quota_volume_restore_admit_locked(
+    const RinFS_QuotaVolumeLock* entry, const RinFS_Mount* mount,
+    int transaction_scope_allowed, int recovery_scope_allowed,
+    uint64_t process_id) {
+    if (!entry || !mount) return 0;
+    if (!rinfs_quota_volume_restore_state_valid(entry)) return -1;
+    if (entry->restore_barrier_active == 0u) return 1;
+#if !defined(RIN_KERNEL)
+    if (process_id != 0u &&
+        entry->restore_owner_mount == mount &&
+        entry->restore_owner_mount_epoch == mount->mount_epoch &&
+        entry->restore_owner_process_id == process_id &&
+        entry->restore_recovery_active == 0u &&
+        transaction_scope_allowed)
+        return 1;
+    if (process_id != 0u && recovery_scope_allowed &&
+        ((entry->restore_recovery_active == 0u) ||
+         (entry->restore_owner_mount == mount &&
+          entry->restore_owner_mount_epoch == mount->mount_epoch &&
+          entry->restore_owner_process_id == process_id)))
+        return 1;
+#else
+    (void)transaction_scope_allowed;
+    (void)recovery_scope_allowed;
+    (void)process_id;
+#endif
+    return 0;
+}
+
+static int rinfs_restore_volume_barrier_begin(RinFS_Mount* mount);
+static int rinfs_restore_volume_barrier_clear(RinFS_Mount* mount);
+static int rinfs_restore_volume_barrier_transaction_admit(
+    RinFS_Mount* mount);
+static int rinfs_restore_volume_barrier_recovery_begin(
+    RinFS_Mount* mount);
+static int rinfs_restore_volume_barrier_recovery_finish(
+    RinFS_Mount* mount, int recovery_succeeded);
+
+static volatile uint32_t g_rinfs_quota_volume_registry_lock;
+/* Zero is reserved for mounts that have not observed a volume yet. This
+ * monotonically assigns fresh generations when a registry slot is reused. */
+static uint64_t g_rinfs_volume_cache_generation_next = 1u;
+static RinFS_QuotaVolumeLock
+    g_rinfs_quota_volume_locks[RINFS_QUOTA_VOLUME_LOCK_CAPACITY];
+
+static int rinfs_volume_cache_generation_next_locked(uint64_t* generation) {
+    if (generation != NULL) *generation = 0u;
+    if (generation == NULL || g_rinfs_volume_cache_generation_next == 0u ||
+        g_rinfs_volume_cache_generation_next == UINT64_MAX)
+        return RINFS_ERR_OVERFLOW;
+    *generation = g_rinfs_volume_cache_generation_next++;
+    return RINFS_OK;
+}
+
+static int rinfs_quota_volume_generation_advance(
+    RinFS_Mount* mount, RinFS_QuotaVolumeLock* entry) {
+    uint64_t generation = 0u;
+    uint32_t token;
+    int error = RINFS_OK;
+    if (mount == NULL || entry == NULL) return RINFS_ERR_INVAL;
+    token = rinfs_shared_lock_token(mount);
+    rinfs_spin_lock(&g_rinfs_quota_volume_registry_lock);
+    if (token == 0u || entry->owner_mount != mount ||
+        __atomic_load_n(&entry->lock_word, __ATOMIC_ACQUIRE) != token ||
+        entry->initialized == 0u || entry->dev_id != mount->dev_id ||
+        entry->dev_offset != mount->dev_offset) {
+        error = RINFS_ERR_STALE;
+    } else {
+        error = rinfs_volume_cache_generation_next_locked(&generation);
+        if (error == RINFS_OK) {
+            entry->cache_generation = generation;
+            mount->volume_cache_generation = generation;
+        }
+    }
+    rinfs_spin_unlock(&g_rinfs_quota_volume_registry_lock);
+    if (error != RINFS_OK) rinfs_mount_force_readonly(mount);
+    return error;
+}
+
+static int rinfs_quota_volume_lock_acquire(
+    RinFS_Mount* mount, RinFS_QuotaVolumeLock** lock_out,
+    int* recovered_out, uint32_t* recovered_owner_out) {
+    RinFS_QuotaVolumeLock* entry = NULL;
+    int free_index = -1;
+    uint32_t token;
+    uint32_t spins = 0u;
+    int recovered = 0;
+#if !defined(RIN_KERNEL)
+    int transaction_scope_allowed = 0;
+    int recovery_scope_allowed = 0;
+    uint64_t process_id = 0u;
+#endif
+    if (lock_out) *lock_out = NULL;
+    if (recovered_out) *recovered_out = 0;
+    if (recovered_owner_out) *recovered_owner_out = 0u;
+    if (!mount || !mount->mounted || !lock_out) return RINFS_ERR_INVAL;
+#if !defined(RIN_KERNEL)
+    transaction_scope_allowed = rinfs_restore_internal_scope_allows(mount);
+    recovery_scope_allowed =
+        rinfs_restore_internal_recovery_scope_allows(mount);
+    process_id = rinfs_restore_current_process_id();
+#endif
+    rinfs_spin_lock(&g_rinfs_quota_volume_registry_lock);
+    for (uint32_t index = 0u;
+         index < RINFS_QUOTA_VOLUME_LOCK_CAPACITY; ++index) {
+        RinFS_QuotaVolumeLock* candidate =
+            &g_rinfs_quota_volume_locks[index];
+        if (candidate->initialized != 0u &&
+            candidate->dev_id == mount->dev_id &&
+            candidate->dev_offset == mount->dev_offset) {
+            entry = candidate;
+            break;
+        }
+        if ((candidate->initialized == 0u || candidate->users == 0u) &&
+            candidate->lock_word == 0u &&
+            candidate->restore_barrier_active == 0u &&
+            candidate->restore_recovery_active == 0u &&
+            candidate->restore_owner_mount == NULL &&
+            candidate->restore_owner_mount_epoch == 0u &&
+            candidate->restore_owner_process_id == 0u &&
+            free_index < 0)
+            free_index = (int)index;
+    }
+    if (entry) {
+        if (entry->users == UINT32_MAX) {
+            rinfs_spin_unlock(&g_rinfs_quota_volume_registry_lock);
+            return RINFS_ERR_OVERFLOW;
+        }
+        ++entry->users;
+    } else if (free_index >= 0) {
+        uint64_t generation = 0u;
+        entry = &g_rinfs_quota_volume_locks[free_index];
+        if (rinfs_volume_cache_generation_next_locked(&generation) !=
+            RINFS_OK) {
+            rinfs_spin_unlock(&g_rinfs_quota_volume_registry_lock);
+            return RINFS_ERR_OVERFLOW;
+        }
+        entry->dev_id = mount->dev_id;
+        entry->dev_offset = mount->dev_offset;
+        entry->cache_generation = generation;
+        entry->users = 1u;
+        entry->initialized = 1u;
+        entry->restore_barrier_active = 0u;
+        entry->restore_recovery_active = 0u;
+        entry->restore_owner_mount = NULL;
+        entry->restore_owner_mount_epoch = 0u;
+        entry->restore_owner_process_id = 0u;
+        entry->owner_mount = NULL;
+    }
+    rinfs_spin_unlock(&g_rinfs_quota_volume_registry_lock);
+    if (!entry) return RINFS_ERR_NOMEM;
+
+    token = rinfs_shared_lock_token(mount);
+    if (token == 0u) {
+        rinfs_spin_lock(&g_rinfs_quota_volume_registry_lock);
+        --entry->users;
+        rinfs_spin_unlock(&g_rinfs_quota_volume_registry_lock);
+        return RINFS_ERR_CORRUPT;
+    }
+    rinfs_spin_preempt_enter();
+    for (;;) {
+        uint32_t observed;
+        RinFS_Mount* owner;
+        rinfs_spin_lock(&g_rinfs_quota_volume_registry_lock);
+        /* Recheck on every gate wait iteration. A restore can publish its
+         * barrier after this caller registered but before it acquires the
+         * volume lock. */
+        {
+            int restore_admit = rinfs_quota_volume_restore_admit_locked(
+                entry, mount,
+#if !defined(RIN_KERNEL)
+                transaction_scope_allowed, recovery_scope_allowed,
+                process_id
+#else
+                0, 0, 0u
+#endif
+                );
+            if (restore_admit <= 0) {
+                if (entry->users == 0u) {
+                    rinfs_spin_unlock(&g_rinfs_quota_volume_registry_lock);
+                    rinfs_mount_force_readonly(mount);
+                    rinfs_spin_preempt_leave();
+                    return RINFS_ERR_CORRUPT;
+                }
+                --entry->users;
+                rinfs_spin_unlock(&g_rinfs_quota_volume_registry_lock);
+                rinfs_spin_preempt_leave();
+                if (restore_admit < 0) {
+                    rinfs_mount_force_readonly(mount);
+                    return RINFS_ERR_CORRUPT;
+                }
+                return RINFS_ERR_BUSY;
+            }
+        }
+        observed = __atomic_load_n(&entry->lock_word, __ATOMIC_ACQUIRE);
+        if (observed == 0u) {
+            int refresh_error;
+            entry->owner_mount = mount;
+            __atomic_store_n(&entry->lock_word, token, __ATOMIC_RELEASE);
+            rinfs_spin_unlock(&g_rinfs_quota_volume_registry_lock);
+            *lock_out = entry;
+            /* A second RinFS_Mount has its own inode cache. Invalidate it
+             * after the volume gate is held only when a gated operation has
+             * advanced the shared generation since this mount last observed
+             * it. */
+            refresh_error = mount->volume_cache_generation ==
+                                    entry->cache_generation
+                ? RINFS_OK : rinfs_inode_cache_invalidate(mount, 0u);
+            if (refresh_error != RINFS_OK) {
+                int unlock_error =
+                    rinfs_quota_volume_lock_release(mount, entry);
+                *lock_out = NULL;
+                return unlock_error == RINFS_OK ? refresh_error
+                                                : unlock_error;
+            }
+            mount->volume_cache_generation = entry->cache_generation;
+            if (recovered_out) *recovered_out = recovered;
+            return RINFS_OK;
+        }
+        owner = entry->owner_mount;
+        if (owner == NULL) {
+            rinfs_spin_unlock(&g_rinfs_quota_volume_registry_lock);
+            rinfs_mount_force_readonly(mount);
+            rinfs_spin_preempt_leave();
+            rinfs_spin_lock(&g_rinfs_quota_volume_registry_lock);
+            --entry->users;
+            rinfs_spin_unlock(&g_rinfs_quota_volume_registry_lock);
+            return RINFS_ERR_CORRUPT;
+        }
+        if ((observed & RINFS_SHARED_LOCK_OWNER_TAG) == 0u &&
+            observed != 1u) {
+            rinfs_spin_unlock(&g_rinfs_quota_volume_registry_lock);
+            rinfs_mount_force_readonly(mount);
+            rinfs_spin_preempt_leave();
+            rinfs_spin_lock(&g_rinfs_quota_volume_registry_lock);
+            --entry->users;
+            rinfs_spin_unlock(&g_rinfs_quota_volume_registry_lock);
+            return RINFS_ERR_CORRUPT;
+        }
+        if ((observed & RINFS_SHARED_LOCK_OWNER_TAG) != 0u) {
+            int owner_dead = rinfs_shared_lock_owner_dead(owner, observed);
+            if (owner_dead < 0) {
+                rinfs_spin_unlock(&g_rinfs_quota_volume_registry_lock);
+                rinfs_mount_force_readonly(mount);
+                rinfs_spin_preempt_leave();
+                rinfs_spin_lock(&g_rinfs_quota_volume_registry_lock);
+                --entry->users;
+                rinfs_spin_unlock(&g_rinfs_quota_volume_registry_lock);
+                return RINFS_ERR_CORRUPT;
+            }
+            if (owner_dead != 0) {
+                int refresh_error;
+                uint64_t generation = 0u;
+                int generation_error =
+                    rinfs_volume_cache_generation_next_locked(&generation);
+                if (generation_error != RINFS_OK) {
+                    rinfs_spin_unlock(&g_rinfs_quota_volume_registry_lock);
+                    rinfs_mount_force_readonly(mount);
+                    rinfs_spin_preempt_leave();
+                    rinfs_spin_lock(&g_rinfs_quota_volume_registry_lock);
+                    --entry->users;
+                    rinfs_spin_unlock(&g_rinfs_quota_volume_registry_lock);
+                    return generation_error;
+                }
+                entry->cache_generation = generation;
+                /* The dead owner held one registry reference. Drop it while
+                 * transferring ownership so the slot can still be recycled
+                 * after all live waiters leave. */
+                if (entry->users > 1u) --entry->users;
+                entry->owner_mount = mount;
+                __atomic_store_n(&entry->lock_word, token,
+                                 __ATOMIC_RELEASE);
+                rinfs_spin_unlock(&g_rinfs_quota_volume_registry_lock);
+                recovered = 1;
+                if (recovered_owner_out) *recovered_owner_out = observed;
+                *lock_out = entry;
+                refresh_error = rinfs_inode_cache_invalidate(mount, 0u);
+                if (refresh_error != RINFS_OK) {
+                    int unlock_error =
+                        rinfs_quota_volume_lock_release(mount, entry);
+                    *lock_out = NULL;
+                    return unlock_error == RINFS_OK ? refresh_error
+                                                    : unlock_error;
+                }
+                mount->volume_cache_generation = entry->cache_generation;
+                if (recovered_out) *recovered_out = 1;
+                return RINFS_OK;
+            }
+        }
+        /* Token 1 belongs to a non-shared mount, which has no owner ledger to
+         * query. Keep waiting until its live operation releases the gate. */
+        rinfs_spin_unlock(&g_rinfs_quota_volume_registry_lock);
+        if (++spins == 4096u) {
+#if defined(RIN_FREESTANDING) && !defined(RIN_KERNEL)
+            platform_thread_yield();
+#endif
+            spins = 0u;
+        }
+        __asm__ volatile("pause");
+    }
+}
+
+static int rinfs_quota_volume_lock_release(
+    RinFS_Mount* mount, RinFS_QuotaVolumeLock* entry) {
+    uint32_t token;
+    int result = RINFS_OK;
+    if (!mount || !entry) result = RINFS_ERR_INVAL;
+    else {
+        token = rinfs_shared_lock_token(mount);
+        rinfs_spin_lock(&g_rinfs_quota_volume_registry_lock);
+        if (token == 0u || entry->owner_mount != mount ||
+            __atomic_load_n(&entry->lock_word, __ATOMIC_ACQUIRE) != token) {
+            rinfs_mount_force_readonly(mount);
+            result = RINFS_ERR_STALE;
+        } else {
+            entry->owner_mount = NULL;
+            __atomic_store_n(&entry->lock_word, 0u, __ATOMIC_RELEASE);
+        }
+        if (entry->users != 0u) --entry->users;
+        rinfs_spin_unlock(&g_rinfs_quota_volume_registry_lock);
+    }
+    rinfs_spin_preempt_leave();
+    return result;
+}
+
+typedef struct RinFS_VolumeOperationScope {
+    RinFS_Mount* mount;
+    RinFS_QuotaVolumeLock* lock;
+    uint32_t active;
+} RinFS_VolumeOperationScope;
+
+static int rinfs_quota_reserve_inode_blocks_locked(
+    RinFS_Mount* mount, const RinFS_Inode* inode,
+    uint64_t block_units);
+
+/* Read paths use the same volume exclusion as quota-aware mutations. The
+ * gate compares the module-local volume generation and drops this mount's
+ * inode cache when another operation has advanced it. */
+static int rinfs_volume_operation_scope_begin(
+    RinFS_Mount* mount, RinFS_VolumeOperationScope* scope) {
+    RinFS_QuotaVolumeLock* lock = NULL;
+    int error;
+    if (scope) rinfs_memset(scope, 0, sizeof(*scope));
+    if (!mount || !mount->mounted || !scope) return RINFS_ERR_INVAL;
+    error = rinfs_quota_volume_lock_acquire(mount, &lock, NULL, NULL);
+    if (error != RINFS_OK) return error;
+    scope->mount = mount;
+    scope->lock = lock;
+    scope->active = 1u;
+    return RINFS_OK;
+}
+
+static int64_t rinfs_volume_operation_scope_finish(
+    RinFS_VolumeOperationScope* scope, int64_t operation_result) {
+    int unlock_error = RINFS_OK;
+    if (!scope) return RINFS_ERR_INVAL;
+    if (scope->active != 0u) {
+        if (scope->active != 1u || !scope->mount || !scope->lock)
+            unlock_error = RINFS_ERR_CORRUPT;
+        else
+            unlock_error = rinfs_quota_volume_lock_release(
+                scope->mount, scope->lock);
+    }
+    rinfs_memset(scope, 0, sizeof(*scope));
+    return unlock_error == RINFS_OK ? operation_result : unlock_error;
+}
+
+static int64_t rinfs_volume_operation_scope_finish_mutation(
+    RinFS_VolumeOperationScope* scope, int64_t operation_result) {
+    int generation_error = RINFS_OK;
+    if (scope != NULL && scope->active == 1u && scope->mount != NULL &&
+        scope->lock != NULL)
+        generation_error = rinfs_quota_volume_generation_advance(
+            scope->mount, scope->lock);
+    if (operation_result == RINFS_OK && generation_error != RINFS_OK)
+        operation_result = generation_error;
+    return rinfs_volume_operation_scope_finish(scope, operation_result);
+}
+
+static int rinfs_restore_volume_barrier_begin(RinFS_Mount* mount) {
+#if defined(RIN_KERNEL)
+    (void)mount;
+    return RINFS_OK;
+#else
+    RinFS_VolumeOperationScope operation = {0};
+    RinFS_QuotaVolumeLock* entry;
+    uint64_t process_id;
+    int error;
+    int unlock_error;
+    if (!mount || mount->mount_epoch == 0u) return RINFS_ERR_INVAL;
+    process_id = rinfs_restore_current_process_id();
+    if (process_id == 0u) return RINFS_ERR_BUSY;
+    error = rinfs_volume_operation_scope_begin(mount, &operation);
+    if (error != RINFS_OK) return error;
+    entry = operation.lock;
+    rinfs_spin_lock(&g_rinfs_quota_volume_registry_lock);
+    if (entry->owner_mount != mount ||
+        __atomic_load_n(&entry->lock_word, __ATOMIC_ACQUIRE) !=
+            rinfs_shared_lock_token(mount)) {
+        error = RINFS_ERR_STALE;
+    } else if (!rinfs_quota_volume_restore_state_valid(entry)) {
+        error = RINFS_ERR_CORRUPT;
+    } else if (entry->restore_barrier_active != 0u) {
+        error = RINFS_ERR_BUSY;
+    } else if (entry->users == UINT32_MAX) {
+        error = RINFS_ERR_OVERFLOW;
+    } else {
+        /* The extra user reference pins this volume identity while the
+         * durable restore marker is authoritative between API calls. */
+        ++entry->users;
+        entry->restore_owner_mount = mount;
+        entry->restore_owner_mount_epoch = mount->mount_epoch;
+        entry->restore_owner_process_id = process_id;
+        entry->restore_recovery_active = 0u;
+        __atomic_store_n(&entry->restore_barrier_active, 1u,
+                         __ATOMIC_RELEASE);
+        error = RINFS_OK;
+    }
+    rinfs_spin_unlock(&g_rinfs_quota_volume_registry_lock);
+    unlock_error = (int)rinfs_volume_operation_scope_finish(&operation,
+                                                             RINFS_OK);
+    if (error == RINFS_OK) error = unlock_error;
+    if (error == RINFS_ERR_CORRUPT) rinfs_mount_force_readonly(mount);
+    return error;
+#endif
+}
+
+static int rinfs_restore_volume_barrier_clear(RinFS_Mount* mount) {
+#if defined(RIN_KERNEL)
+    (void)mount;
+    return RINFS_OK;
+#else
+    RinFS_VolumeOperationScope operation = {0};
+    RinFS_QuotaVolumeLock* entry = NULL;
+    uint64_t process_id;
+    int error = RINFS_ERR_STALE;
+    int clear_barrier = 0;
+    int unlock_error;
+    if (!mount || mount->mount_epoch == 0u) return RINFS_ERR_INVAL;
+    process_id = rinfs_restore_current_process_id();
+    if (process_id == 0u) return RINFS_ERR_BUSY;
+    error = rinfs_volume_operation_scope_begin(mount, &operation);
+    if (error != RINFS_OK) return error;
+    rinfs_spin_lock(&g_rinfs_quota_volume_registry_lock);
+    for (uint32_t index = 0u;
+         index < RINFS_QUOTA_VOLUME_LOCK_CAPACITY; ++index) {
+        RinFS_QuotaVolumeLock* candidate =
+            &g_rinfs_quota_volume_locks[index];
+        if (candidate->initialized != 0u &&
+            candidate->dev_id == mount->dev_id &&
+            candidate->dev_offset == mount->dev_offset) {
+            entry = candidate;
+            break;
+        }
+    }
+    if (entry && !rinfs_quota_volume_restore_state_valid(entry)) {
+        error = RINFS_ERR_CORRUPT;
+    } else if (entry && entry->restore_barrier_active == 1u &&
+        entry->owner_mount == mount &&
+        __atomic_load_n(&entry->lock_word, __ATOMIC_ACQUIRE) ==
+            rinfs_shared_lock_token(mount) &&
+        entry->restore_owner_mount == mount &&
+        entry->restore_owner_mount_epoch == mount->mount_epoch &&
+        entry->restore_owner_process_id == process_id &&
+        entry->users > 1u) {
+        clear_barrier = 1;
+        error = RINFS_OK;
+    } else if (entry && entry->restore_barrier_active == 0u) {
+        error = RINFS_OK;
+    } else if (entry && entry->restore_barrier_active != 1u) {
+        error = RINFS_ERR_CORRUPT;
+    } else if (entry && entry->restore_owner_mount == mount &&
+               entry->restore_owner_mount_epoch == mount->mount_epoch &&
+               entry->restore_owner_process_id == process_id &&
+               entry->users <= 1u) {
+        error = RINFS_ERR_CORRUPT;
+    } else if (entry && entry->restore_owner_mount == mount &&
+               entry->restore_owner_mount_epoch == mount->mount_epoch &&
+               entry->restore_owner_process_id == process_id &&
+               __atomic_load_n(&entry->lock_word, __ATOMIC_ACQUIRE) != 0u) {
+        error = RINFS_ERR_BUSY;
+    }
+    rinfs_spin_unlock(&g_rinfs_quota_volume_registry_lock);
+    if (clear_barrier && error == RINFS_OK) {
+        /* Publish the final cache generation while the volume gate is still
+         * held; aliases cannot resume until after they can observe it. */
+        error = rinfs_inode_cache_invalidate(mount, 0u);
+        if (error == RINFS_OK)
+            error = rinfs_quota_volume_generation_advance(
+                mount, operation.lock);
+        if (error == RINFS_OK) {
+            rinfs_spin_lock(&g_rinfs_quota_volume_registry_lock);
+            if (!rinfs_quota_volume_restore_state_valid(entry) ||
+                entry->restore_barrier_active != 1u ||
+                entry->restore_owner_mount != mount ||
+                entry->restore_owner_mount_epoch != mount->mount_epoch ||
+                entry->restore_owner_process_id != process_id ||
+                entry->owner_mount != mount ||
+                __atomic_load_n(&entry->lock_word, __ATOMIC_ACQUIRE) !=
+                    rinfs_shared_lock_token(mount) ||
+                entry->users <= 1u) {
+                error = RINFS_ERR_CORRUPT;
+            } else {
+                entry->restore_recovery_active = 0u;
+                entry->restore_owner_mount = NULL;
+                entry->restore_owner_mount_epoch = 0u;
+                entry->restore_owner_process_id = 0u;
+                __atomic_store_n(&entry->restore_barrier_active, 0u,
+                                 __ATOMIC_RELEASE);
+                --entry->users;
+                error = RINFS_OK;
+            }
+            rinfs_spin_unlock(&g_rinfs_quota_volume_registry_lock);
+        }
+    }
+    unlock_error = (int)rinfs_volume_operation_scope_finish(&operation,
+                                                             RINFS_OK);
+    if (error == RINFS_OK) error = unlock_error;
+    if (error != RINFS_OK) rinfs_mount_force_readonly(mount);
+    return error;
+#endif
 }
 
 static int rinfs_shared_allocation_recover_locked(RinFS_Mount* mount,
@@ -2127,7 +2729,7 @@ static int rinfs_allocator_recovery_set_bit_locked(
     if (!bitmap)
         return rinfs_allocator_recovery_fail(
             mount, inode_bitmap, RINFS_ERR_NOMEM);
-    err = rinfs_block_read(mount, bitmap_start + bitmap_index, bitmap);
+    err = rinfs_block_read_internal(mount, bitmap_start + bitmap_index, bitmap);
     if (err == RINFS_OK &&
         (((bitmap[byte_offset] & mask) != 0u) != (set != 0))) {
         if (set)
@@ -2138,7 +2740,7 @@ static int rinfs_allocator_recovery_set_bit_locked(
             mount, bitmap_start + bitmap_index, bitmap);
         if (err == RINFS_OK) err = disk_flush(mount);
         if (err == RINFS_OK)
-            err = rinfs_block_read(mount, bitmap_start + bitmap_index,
+            err = rinfs_block_read_internal(mount, bitmap_start + bitmap_index,
                                    bitmap);
     }
     if (err != RINFS_OK ||
@@ -2213,7 +2815,7 @@ static int rinfs_shared_allocation_recover_log_locked(
             target > mount->sb.s_inode_count)
             return rinfs_allocator_recovery_fail(
                 mount, inode_bitmap, RINFS_ERR_CORRUPT);
-        err = rinfs_inode_read(mount, target, &inode);
+        err = rinfs_inode_read_internal(mount, target, &inode);
         if (err != RINFS_OK)
             return rinfs_allocator_recovery_fail(mount, inode_bitmap, err);
         /* The log is published before the inode-table redo. Reading through
@@ -2494,7 +3096,7 @@ static int rinfs_inode_table_recover_log_locked(
     err = rinfs_recovery_block_write(mount, log->block, log->data);
     if (err == RINFS_OK) err = disk_flush(mount);
     if (err == RINFS_OK)
-        err = rinfs_block_read(mount, log->block, verify);
+        err = rinfs_block_read_internal(mount, log->block, verify);
     if (err != RINFS_OK)
         return rinfs_inode_table_recovery_fail(mount, err);
     if (rinfs_memcmp(verify, log->data, log->bytes) != 0)
@@ -2744,7 +3346,8 @@ static int rinfs_restore_internal_scope_enter(
     if (!mount) return RINFS_ERR_INVAL;
     for (current = g_rinfs_restore_internal_scope_top;
          current && nested < 64u; current = current->previous, ++nested) {
-        if (current->active != 1u || !current->mount ||
+        if (current->active != 1u || current->recovery_scope > 1u ||
+            !current->mount ||
             current->process_id == 0u)
             return RINFS_ERR_CORRUPT;
     }
@@ -2754,10 +3357,22 @@ static int rinfs_restore_internal_scope_enter(
     scope->mount = mount;
     scope->process_id = process_id;
     scope->previous = g_rinfs_restore_internal_scope_top;
+    scope->recovery_scope = 0u;
     scope->active = 1u;
     g_rinfs_restore_internal_scope_top = scope;
     return RINFS_OK;
 #endif
+}
+
+static int rinfs_restore_internal_recovery_scope_enter(
+    RinFS_Mount* mount, RinFS_RestoreInternalScope* scope) {
+    int error = rinfs_restore_internal_scope_enter(mount, scope);
+#if !defined(RIN_KERNEL)
+    if (error == RINFS_OK) scope->recovery_scope = 1u;
+#else
+    (void)mount;
+#endif
+    return error;
 }
 
 static void rinfs_restore_internal_scope_leave(
@@ -2780,6 +3395,7 @@ static void rinfs_restore_internal_scope_leave(
     }
 #endif
     scope->active = 0u;
+    scope->recovery_scope = 0u;
     scope->mount = NULL;
     scope->process_id = 0u;
     scope->previous = NULL;
@@ -2809,12 +3425,36 @@ static int rinfs_restore_internal_scope_allows(const RinFS_Mount* mount) {
      * closed. Internal scopes are lexical and should never approach this. */
     for (scope = g_rinfs_restore_internal_scope_top;
          scope && visited < 64u; scope = scope->previous, ++visited) {
+        if (scope->active != 1u || scope->recovery_scope > 1u ||
+            !scope->mount || scope->process_id == 0u)
+            return 0;
         if (scope->active == 1u && scope->mount == mount &&
             scope->process_id == process_id)
             allowed = 1;
     }
     /* Do not accept an otherwise matching scope if the chain is cyclic or
      * exceeds the supported nesting bound. */
+    return scope == NULL && allowed;
+}
+
+static int rinfs_restore_internal_recovery_scope_allows(
+    const RinFS_Mount* mount) {
+    RinFS_RestoreInternalScope* scope;
+    uint64_t process_id;
+    uint32_t visited = 0u;
+    int allowed = 0;
+    if (!mount) return 0;
+    process_id = rinfs_restore_current_process_id();
+    if (process_id == 0u) return 0;
+    for (scope = g_rinfs_restore_internal_scope_top;
+         scope && visited < 64u; scope = scope->previous, ++visited) {
+        if (scope->active != 1u || scope->recovery_scope > 1u ||
+            !scope->mount || scope->process_id == 0u)
+            return 0;
+        if (scope->active == 1u && scope->recovery_scope == 1u &&
+            scope->mount == mount && scope->process_id == process_id)
+            allowed = 1;
+    }
     return scope == NULL && allowed;
 }
 #endif
@@ -5407,7 +6047,7 @@ static int rinfs_directory_index_lookup(
             rinfs_free(block);
             return RINFS_ERR_CORRUPT;
         }
-        if (rinfs_block_read(mount, candidate.physical_block, block) !=
+        if (rinfs_block_read_internal(mount, candidate.physical_block, block) !=
             RINFS_OK) {
             rinfs_free(block);
             return RINFS_ERR_IO;
@@ -5544,7 +6184,7 @@ static int rinfs_directory_index_build(RinFS_Mount* mount,
             rinfs_free(block);
             return err == RINFS_OK ? RINFS_ERR_CORRUPT : err;
         }
-        err = rinfs_block_read(mount, physical_block, block);
+        err = rinfs_block_read_internal(mount, physical_block, block);
         if (err != RINFS_OK) {
             rinfs_free(block);
             return err;
@@ -6323,23 +6963,35 @@ static int rinfs_page_cache_release_mapped_page_unscoped(
 int rinfs_page_cache_release_view(RinFS_Mount* mount,
                                   uintptr_t cache_token) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
     int error;
     if (!mount) return RINFS_ERR_INVAL;
     error = rinfs_mount_operation_scope_begin(mount, &operation);
     if (error != RINFS_OK) return error;
+    error = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (error != RINFS_OK)
+        return rinfs_mount_operation_scope_finish(&operation, error);
     error = rinfs_page_cache_release_view_unscoped(mount, cache_token);
+    error = (int)rinfs_volume_operation_scope_finish(
+        &volume_operation, error);
     return rinfs_mount_operation_scope_finish(&operation, error);
 }
 
 int rinfs_page_cache_release_mapped_page(RinFS_Mount* mount,
                                          uint64_t physical_address) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
     int error;
     if (!mount) return RINFS_ERR_NOENT;
     error = rinfs_mount_operation_scope_begin(mount, &operation);
     if (error != RINFS_OK) return error;
+    error = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (error != RINFS_OK)
+        return rinfs_mount_operation_scope_finish(&operation, error);
     error = rinfs_page_cache_release_mapped_page_unscoped(
         mount, physical_address);
+    error = (int)rinfs_volume_operation_scope_finish(
+        &volume_operation, error);
     return rinfs_mount_operation_scope_finish(&operation, error);
 }
 
@@ -6418,13 +7070,19 @@ static int rinfs_page_cache_mark_mapped_page_dirty_unscoped(
 int rinfs_page_cache_mark_mapped_page_dirty(RinFS_Mount* mount,
                                             uint64_t physical_address) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
     int error;
     if (!mount || !mount->page_cache || physical_address == 0u)
         return RINFS_ERR_NOENT;
     error = rinfs_mount_operation_scope_begin(mount, &operation);
     if (error != RINFS_OK) return error;
+    error = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (error != RINFS_OK)
+        return rinfs_mount_operation_scope_finish(&operation, error);
     error = rinfs_page_cache_mark_mapped_page_dirty_unscoped(
         mount, physical_address);
+    error = (int)rinfs_volume_operation_scope_finish(
+        &volume_operation, error);
     return rinfs_mount_operation_scope_finish(&operation, error);
 }
 
@@ -6558,7 +7216,7 @@ static int rinfs_page_cache_acquire(RinFS_Mount* mount, uint64_t inode_num,
             if (zero_fill || physical == 0u) {
                 rinfs_memset(entry->data, 0, RINFS_PAGE_CACHE_PAGE_SIZE);
             } else {
-                err = rinfs_block_read(mount, physical, entry->data);
+                err = rinfs_block_read_internal(mount, physical, entry->data);
             }
         }
 
@@ -6974,6 +7632,9 @@ static int rinfs_page_cache_readahead(RinFS_Mount* mount, uint64_t inode_num,
     return RINFS_OK;
 }
 
+static int rinfs_page_cache_writeback_step_unscoped(
+    RinFS_Mount* mount, uint32_t max_entries, uint32_t* written_out);
+
 static int rinfs_page_cache_write(RinFS_Mount* mount, uint64_t inode_num,
                                   RinFS_Inode* inode, uint64_t page_index,
                                   uint64_t physical_block, int new_block,
@@ -7001,7 +7662,8 @@ static int rinfs_page_cache_write(RinFS_Mount* mount, uint64_t inode_num,
             new_block, 1, &entry);
         if (err != RINFS_ERR_PENDING)
             break;
-        err = rinfs_page_cache_writeback_step(mount, 8u, &written);
+        err = rinfs_page_cache_writeback_step_unscoped(
+            mount, 8u, &written);
         if (err != RINFS_OK)
             return err;
         if (written == 0u)
@@ -7408,6 +8070,51 @@ static int rinfs_page_cache_sync(RinFS_Mount* mount, uint64_t inode_num,
     }
 }
 
+/* Report pending while a page in the selected identity/range is being
+ * migrated or written back. This is deliberately wait-only: it does not
+ * claim dirty entries or start block I/O. */
+static int rinfs_page_cache_wait(RinFS_Mount* mount, uint64_t inode_num,
+                                 uint32_t inode_generation,
+                                 uint64_t content_version,
+                                 uint64_t range_page_start,
+                                 uint64_t page_end) {
+    RinFS_PageCache* cache;
+    uint32_t index;
+    int pending = 0;
+    int result;
+    if (!mount || !mount->page_cache) return RINFS_OK;
+    cache = mount->page_cache;
+    result = rinfs_page_cache_lock(cache);
+    if (result != RINFS_OK) return result;
+    for (index = 0u; index < RINFS_PAGE_CACHE_CAPACITY; ++index) {
+        RinFS_PageCacheEntry* entry = &cache->entries[index];
+        if (!entry->valid || entry->page_index < range_page_start ||
+            (inode_num != 0u && entry->inode_num != inode_num) ||
+            (inode_generation != 0u &&
+             entry->inode_generation != inode_generation) ||
+            (content_version != 0u &&
+             entry->content_version != content_version) ||
+            (page_end != 0u && entry->page_index >= page_end))
+            continue;
+        if (entry->migrating ||
+            entry->state == RINFS_PAGE_CACHE_WRITEBACK) {
+            pending = 1;
+            continue;
+        }
+        if (entry->writeback_error != RINFS_OK &&
+            entry->state == RINFS_PAGE_CACHE_DIRTY) {
+            result = entry->writeback_error;
+            break;
+        }
+    }
+    {
+        int unlock_error = rinfs_page_cache_unlock(cache);
+        if (unlock_error != RINFS_OK) return unlock_error;
+    }
+    if (result != RINFS_OK) return result;
+    return pending ? RINFS_ERR_PENDING : RINFS_OK;
+}
+
 static int rinfs_page_cache_apply_advice_unscoped(
     RinFS_Mount* mount, uint64_t inode_num, uint64_t offset,
     uint64_t length, uint32_t advice) {
@@ -7470,12 +8177,18 @@ int rinfs_page_cache_apply_advice(RinFS_Mount* mount, uint64_t inode_num,
                                   uint64_t offset, uint64_t length,
                                   uint32_t advice) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
     int error;
     if (!mount || !mount->mounted) return RINFS_ERR_INVAL;
     error = rinfs_mount_operation_scope_begin(mount, &operation);
     if (error != RINFS_OK) return error;
+    error = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (error != RINFS_OK)
+        return rinfs_mount_operation_scope_finish(&operation, error);
     error = rinfs_page_cache_apply_advice_unscoped(
         mount, inode_num, offset, length, advice);
+    error = (int)rinfs_volume_operation_scope_finish(
+        &volume_operation, error);
     return rinfs_mount_operation_scope_finish(&operation, error);
 }
 
@@ -7685,20 +8398,27 @@ static int rinfs_page_cache_reclaim_unscoped(
 int rinfs_page_cache_reclaim(RinFS_Mount* mount, uint32_t max_entries,
                              uint32_t* reclaimed_out) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
     int error;
     if (reclaimed_out) *reclaimed_out = 0u;
     if (!mount || !mount->mounted || max_entries == 0u)
         return RINFS_ERR_INVAL;
     error = rinfs_mount_operation_scope_begin(mount, &operation);
     if (error != RINFS_OK) return error;
+    error = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (error != RINFS_OK)
+        return rinfs_mount_operation_scope_finish(&operation, error);
     error = rinfs_page_cache_reclaim_unscoped(
         mount, max_entries, reclaimed_out);
+    error = (int)rinfs_volume_operation_scope_finish(
+        &volume_operation, error);
     return rinfs_mount_operation_scope_finish(&operation, error);
 }
 
 int rinfs_page_cache_snapshot_v1(
     RinFS_Mount* mount, RinFS_PageCacheStatsV1* stats_out) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
     RinFS_PageCacheStatsV1 snapshot;
     RinFS_PageCache* cache;
     int error;
@@ -7707,6 +8427,9 @@ int rinfs_page_cache_snapshot_v1(
     if (!mount->mounted) return RINFS_ERR_NOT_SUPPORTED;
     error = rinfs_mount_operation_scope_begin(mount, &operation);
     if (error != RINFS_OK) return error;
+    error = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (error != RINFS_OK)
+        return rinfs_mount_operation_scope_finish(&operation, error);
     cache = mount->page_cache;
     if (!cache) {
         error = RINFS_ERR_NOT_SUPPORTED;
@@ -7757,6 +8480,8 @@ int rinfs_page_cache_snapshot_v1(
             error = rinfs_page_cache_unlock_status(cache, error);
         }
     }
+    error = (int)rinfs_volume_operation_scope_finish(
+        &volume_operation, error);
     error = rinfs_mount_operation_scope_finish(&operation, error);
     if (error != RINFS_OK) {
         rinfs_memset(stats_out, 0, sizeof(*stats_out));
@@ -7824,14 +8549,20 @@ static int rinfs_page_cache_writeback_step_unscoped(
 int rinfs_page_cache_writeback_step(RinFS_Mount* mount, uint32_t max_entries,
                                     uint32_t* written_out) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
     int error;
     if (written_out) *written_out = 0u;
     if (!mount || !mount->mounted || max_entries == 0u)
         return RINFS_ERR_INVAL;
     error = rinfs_mount_operation_scope_begin(mount, &operation);
     if (error != RINFS_OK) return error;
+    error = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (error != RINFS_OK)
+        return rinfs_mount_operation_scope_finish(&operation, error);
     error = rinfs_page_cache_writeback_step_unscoped(
         mount, max_entries, written_out);
+    error = (int)rinfs_volume_operation_scope_finish_mutation(
+        &volume_operation, error);
     return rinfs_mount_operation_scope_finish(&operation, error);
 }
 
@@ -7885,7 +8616,7 @@ static int rinfs_page_cache_set_pressure_unscoped(
     else if (pressure == RINFS_PAGE_CACHE_PRESSURE_OOM)
         writeback_budget = RINFS_PAGE_CACHE_CAPACITY;
     if (writeback_budget == 0u) return RINFS_OK;
-    writeback_error = rinfs_page_cache_writeback_step(
+    writeback_error = rinfs_page_cache_writeback_step_unscoped(
         mount, writeback_budget, &written);
     return writeback_error == RINFS_OK ? RINFS_OK : writeback_error;
 }
@@ -7893,26 +8624,38 @@ static int rinfs_page_cache_set_pressure_unscoped(
 int rinfs_page_cache_set_pressure(RinFS_Mount* mount,
                                   RinFS_PageCachePressure pressure) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
     int error;
     if (!mount || !mount->mounted || !mount->page_cache ||
         pressure > RINFS_PAGE_CACHE_PRESSURE_OOM)
         return RINFS_ERR_INVAL;
     error = rinfs_mount_operation_scope_begin(mount, &operation);
     if (error != RINFS_OK) return error;
+    error = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (error != RINFS_OK)
+        return rinfs_mount_operation_scope_finish(&operation, error);
     error = rinfs_page_cache_set_pressure_unscoped(mount, pressure);
+    error = (int)rinfs_volume_operation_scope_finish_mutation(
+        &volume_operation, error);
     return rinfs_mount_operation_scope_finish(&operation, error);
 }
 
 int rinfs_page_cache_set_pressure_deferred(
     RinFS_Mount* mount, RinFS_PageCachePressure pressure) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
     int error;
     if (!mount || !mount->mounted || !mount->page_cache ||
         pressure > RINFS_PAGE_CACHE_PRESSURE_OOM)
         return RINFS_ERR_INVAL;
     error = rinfs_mount_operation_scope_begin(mount, &operation);
     if (error != RINFS_OK) return error;
+    error = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (error != RINFS_OK)
+        return rinfs_mount_operation_scope_finish(&operation, error);
     error = rinfs_page_cache_update_pressure_unscoped(mount, pressure);
+    error = (int)rinfs_volume_operation_scope_finish(
+        &volume_operation, error);
     return rinfs_mount_operation_scope_finish(&operation, error);
 }
 
@@ -9357,7 +10100,7 @@ static int rinfs_content_pin_acquire(RinFS_Mount* mount, uint64_t ino,
     for (;;) {
         err = cached_only
                   ? rinfs_inode_read_cached_unscoped(mount, ino, &observed)
-                  : rinfs_inode_read(mount, ino, &observed);
+                  : rinfs_inode_read_internal(mount, ino, &observed);
         if (err != RINFS_OK) return rinfs_content_unlock_status((err), content_unlock_error);
         if (!rinfs_check_inode_type(observed.i_mode))
             return rinfs_content_unlock_status((RINFS_ERR_CORRUPT), content_unlock_error);
@@ -9375,7 +10118,7 @@ static int rinfs_content_pin_acquire(RinFS_Mount* mount, uint64_t ino,
         }
         err = cached_only
                   ? rinfs_inode_read_cached_unscoped(mount, ino, inode_out)
-                  : rinfs_inode_read(mount, ino, inode_out);
+                  : rinfs_inode_read_internal(mount, ino, inode_out);
         if (err != RINFS_OK ||
             inode_out->i_generation != observed.i_generation ||
             !rinfs_check_inode_type(inode_out->i_mode)) {
@@ -10229,6 +10972,69 @@ static int rinfs_content_pin_retain(RinFS_Mount* mount, uint64_t ino,
     return rinfs_content_unlock_status((result), content_unlock_error);
 }
 
+/* The volume operation gate is held by callers. The exact owner ledgers are
+ * module-wide, so a second mount of the same volume can keep the inode alive
+ * after this mount's local content lease has no open references. */
+static int rinfs_volume_inode_has_live_owners(
+    RinFS_Mount* mount, uint64_t ino, uint32_t inode_generation,
+    int* has_live_owners_out) {
+    int found = 0;
+    if (has_live_owners_out) *has_live_owners_out = 0;
+    if (!mount || ino == 0u || inode_generation == 0u ||
+        !has_live_owners_out)
+        return RINFS_ERR_INVAL;
+
+    rinfs_spin_lock(&g_rinfs_close_reference_lock);
+    if (!rinfs_close_ref_audit_locked()) {
+        rinfs_spin_unlock(&g_rinfs_close_reference_lock);
+        return RINFS_ERR_CORRUPT;
+    }
+    for (uint32_t index = 0u; index < RINFS_MAX_CLOSE_REFERENCES; ++index) {
+        const RinFS_CloseReferenceRecord* record =
+            &g_rinfs_close_references[index];
+        if (record->in_use == 1u &&
+            record->state == RINFS_CLOSE_REF_ACTIVE &&
+            record->mount != NULL &&
+            record->mount->dev_id == mount->dev_id &&
+            record->mount->dev_offset == mount->dev_offset &&
+            record->inode_num == ino &&
+            record->inode_generation == inode_generation) {
+            found = 1;
+            break;
+        }
+    }
+    rinfs_spin_unlock(&g_rinfs_close_reference_lock);
+    if (found) {
+        *has_live_owners_out = 1;
+        return RINFS_OK;
+    }
+
+    rinfs_spin_lock(&g_rinfs_mmap_source_lock);
+    if (!rinfs_mmap_source_audit_locked()) {
+        rinfs_spin_unlock(&g_rinfs_mmap_source_lock);
+        return RINFS_ERR_CORRUPT;
+    }
+    for (uint32_t index = 0u;
+         index < RINFS_MAX_MMAP_SOURCE_REFERENCES; ++index) {
+        const RinFS_MmapSourceReference* record =
+            &g_rinfs_mmap_source_references[index];
+        const RinFS_MmapSource* source = record->source;
+        if (source != NULL && record->pin_released == 0u &&
+            record->state != RINFS_MMAP_SOURCE_RELEASED &&
+            record->mount != NULL &&
+            record->mount->dev_id == mount->dev_id &&
+            record->mount->dev_offset == mount->dev_offset &&
+            source->inode_num == ino &&
+            source->inode_generation == inode_generation) {
+            found = 1;
+            break;
+        }
+    }
+    rinfs_spin_unlock(&g_rinfs_mmap_source_lock);
+    *has_live_owners_out = found;
+    return RINFS_OK;
+}
+
 /* Called with the inode writer lease held. It blocks new open pins before a
  * zero-link inode either becomes a deferred orphan or is reclaimed now. */
 static int rinfs_content_delete_mark(RinFS_Mount* mount, uint64_t ino,
@@ -10236,6 +11042,7 @@ static int rinfs_content_delete_mark(RinFS_Mount* mount, uint64_t ino,
     int content_unlock_error = RINFS_OK;
     RinFS_ContentLeaseNode* node;
     int defer = 0;
+    int volume_live_owners = 0;
     {
         int content_lock_error = rinfs_shared_content_lock(mount);
         if (content_lock_error != RINFS_OK)
@@ -10247,7 +11054,12 @@ static int rinfs_content_delete_mark(RinFS_Mount* mount, uint64_t ino,
         defer = node->open_references != 0u;
     }
     rinfs_keep_first_error(&content_unlock_error, rinfs_shared_content_unlock(mount));
-    return rinfs_content_unlock_status((defer), content_unlock_error);
+    if (content_unlock_error != RINFS_OK)
+        return rinfs_content_unlock_status(RINFS_OK, content_unlock_error);
+    int owner_error = rinfs_volume_inode_has_live_owners(
+        mount, ino, inode_generation, &volume_live_owners);
+    if (owner_error != RINFS_OK) return owner_error;
+    return defer || volume_live_owners;
 }
 
 static int rinfs_content_delete_clear(RinFS_Mount* mount, uint64_t ino,
@@ -10787,7 +11599,7 @@ static int rinfs_block_write_durable_verified(RinFS_Mount* mount,
     if (!verify) return RINFS_ERR_NOMEM;
     err = rinfs_block_write_unprepared(mount, block, expected);
     if (err == RINFS_OK) err = disk_flush(mount);
-    if (err == RINFS_OK) err = rinfs_block_read(mount, block, verify);
+    if (err == RINFS_OK) err = rinfs_block_read_internal(mount, block, verify);
     if (err == RINFS_OK &&
         rinfs_memcmp(verify, expected, mount->sb.s_block_size) != 0) {
         err = RINFS_ERR_IO;
@@ -10857,7 +11669,7 @@ static int rinfs_block_alloc_unscoped(RinFS_Mount* mount, uint64_t* block) {
                 uint64_t relative;
                 int err;
                 if (scan_end > bits_per_block) scan_end = bits_per_block;
-                err = rinfs_block_read(
+                err = rinfs_block_read_internal(
                     mount, mount->sb.s_block_bitmap + bm_block, bitmap);
                 if (err != RINFS_OK) {
                     return rinfs_block_allocation_unlock_status(mount, err);
@@ -10946,7 +11758,7 @@ static int rinfs_block_free_unscoped(RinFS_Mount* mount, uint64_t block) {
         return release_err;
     }
     
-    int err = rinfs_block_read(mount, mount->sb.s_block_bitmap + bm_block, bitmap);
+    int err = rinfs_block_read_internal(mount, mount->sb.s_block_bitmap + bm_block, bitmap);
     if (err != RINFS_OK) {
         err = rinfs_block_allocation_unlock_status(mount, err);
         rinfs_free(bitmap);
@@ -11214,7 +12026,7 @@ static int rinfs_block_free_data(RinFS_Mount* mount, uint64_t block) {
     if (error == RINFS_OK) rinfs_discard_queue_enqueue(mount, block);
     return rinfs_mount_operation_scope_finish(&operation, error);
 #else
-    return rinfs_block_free(mount, block);
+    return rinfs_block_free_internal(mount, block);
 #endif
 }
 
@@ -11628,7 +12440,7 @@ static int rinfs_xattr_load(RinFS_Mount* mount, const RinFS_Inode* inode,
     }
     if (!rinfs_valid_allocated_block(mount, inode->i_xattr_block))
         return RINFS_ERR_CORRUPT;
-    result = rinfs_block_read(mount, inode->i_xattr_block, block);
+    result = rinfs_block_read_internal(mount, inode->i_xattr_block, block);
     if (result != RINFS_OK) return result;
     return rinfs_xattr_block_valid(mount, block) ? RINFS_OK
                                                   : RINFS_ERR_CORRUPT;
@@ -11655,14 +12467,14 @@ static int rinfs_xattr_commit_block(RinFS_Mount* mount, uint64_t ino,
      * reached stable storage. Keep the new block allocated and fence writes
      * if publication or retirement is uncertain. */
     if (publication_started_out) *publication_started_out = 1;
-    result = rinfs_inode_write(mount, ino, inode);
+    result = rinfs_inode_write_internal(mount, ino, inode);
     if (result != RINFS_OK) {
         rinfs_mount_force_readonly(mount);
         *inode = original;
         return result;
     }
     if (old_block != 0u && old_block != new_block) {
-        result = rinfs_block_free(mount, old_block);
+        result = rinfs_block_free_internal(mount, old_block);
         if (result != RINFS_OK) {
             rinfs_mount_force_readonly(mount);
             return result;
@@ -11676,7 +12488,7 @@ static int rinfs_xattr_publish_buffer(RinFS_Mount* mount, uint64_t ino,
                                       const uint8_t* block) {
     uint64_t new_block;
     int publication_started = 0;
-    int result = rinfs_block_alloc(mount, &new_block);
+    int result = rinfs_block_alloc_internal(mount, &new_block);
     if (result != RINFS_OK) return result;
     result = rinfs_block_write_unprepared(mount, new_block, block);
     if (result != RINFS_OK) {
@@ -11690,6 +12502,32 @@ static int rinfs_xattr_publish_buffer(RinFS_Mount* mount, uint64_t ino,
         if (rollback_error != RINFS_OK) return rollback_error;
     }
     return result;
+}
+
+static int rinfs_xattr_set_arguments_valid(
+    RinFS_Mount* mount, const char* name, uint32_t name_length,
+    const void* value, uint32_t value_length, uint32_t flags,
+    int allow_default_acl_on_regular_overlay, int* is_posix_acl_out,
+    int* is_default_acl_out) {
+    int is_default_acl = 0;
+    int is_posix_acl = rinfs_xattr_is_posix_acl(
+        name, name_length, &is_default_acl);
+    if (is_posix_acl_out) *is_posix_acl_out = 0;
+    if (is_default_acl_out) *is_default_acl_out = 0;
+    if (mount == NULL || !mount->mounted ||
+        !rinfs_xattr_name_valid(name, name_length) ||
+        (value_length != 0u && value == NULL) ||
+        (flags & ~RINFS_XATTR_SET_FLAGS) != 0u ||
+        flags == RINFS_XATTR_SET_FLAGS ||
+        (allow_default_acl_on_regular_overlay != 0 &&
+         allow_default_acl_on_regular_overlay != 1) ||
+        (allow_default_acl_on_regular_overlay != 0 && !is_default_acl) ||
+        (is_posix_acl && !rinfs_posix_acl_wire_valid(
+             value, value_length, is_default_acl)))
+        return RINFS_ERR_INVAL;
+    if (is_posix_acl_out) *is_posix_acl_out = is_posix_acl;
+    if (is_default_acl_out) *is_default_acl_out = is_default_acl;
+    return RINFS_OK;
 }
 
 static int rinfs_xattr_set_flags_internal(
@@ -11717,32 +12555,23 @@ static int rinfs_xattr_set_flags_internal(
     int is_posix_acl;
     int found;
     int result;
-    is_posix_acl = rinfs_xattr_is_posix_acl(
-        name, name_length, &is_default_acl);
-    if (mount == NULL || !mount->mounted ||
-        !rinfs_xattr_name_valid(name, name_length) ||
-        (value_length != 0u && value == NULL) ||
-        (flags & ~RINFS_XATTR_SET_FLAGS) != 0u ||
-        flags == RINFS_XATTR_SET_FLAGS ||
-        (allow_default_acl_on_regular_overlay != 0 &&
-         allow_default_acl_on_regular_overlay != 1) ||
-        (allow_default_acl_on_regular_overlay != 0 && !is_default_acl) ||
-        (is_posix_acl && !rinfs_posix_acl_wire_valid(
-             value, value_length, is_default_acl))) {
-        return RINFS_ERR_INVAL;
-    }
+    result = rinfs_xattr_set_arguments_valid(
+        mount, name, name_length, value, value_length, flags,
+        allow_default_acl_on_regular_overlay, &is_posix_acl,
+        &is_default_acl);
+    if (result != RINFS_OK) return result;
     result = rinfs_mount_operation_scope_begin(mount, &operation);
     if (result != RINFS_OK) return result;
     result = rinfs_mount_prepare_write(mount);
     if (result != RINFS_OK) goto done;
-    result = rinfs_inode_read(mount, ino, &inode);
+    result = rinfs_inode_read_internal(mount, ino, &inode);
     if (result != RINFS_OK) goto done;
     observed_generation = inode.i_generation;
     result = rinfs_content_lease_acquire(
         mount, ino, observed_generation, 1, &inode_lease,
         &lease_generation);
     if (result != RINFS_OK) goto done;
-    result = rinfs_inode_read(mount, ino, &inode);
+    result = rinfs_inode_read_internal(mount, ino, &inode);
     if (result != RINFS_OK) goto done;
     if (inode.i_generation != observed_generation) {
         result = RINFS_ERR_STALE;
@@ -11860,12 +12689,45 @@ done:
     }
 }
 
+static int rinfs_xattr_get_internal(
+    RinFS_Mount* mount, uint64_t ino, const char* name,
+    uint32_t name_length, void* value, uint32_t value_capacity,
+    uint32_t* value_length_out);
+
 int rinfs_xattr_set_flags(RinFS_Mount* mount, uint64_t ino, const char* name,
                           uint32_t name_length, const void* value,
                           uint32_t value_length, uint32_t flags) {
-    return rinfs_xattr_set_flags_internal(
-        mount, ino, name, name_length, value, value_length, flags,
-        0, 0u, 0, 0u, 0u, 0);
+    RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
+    RinFS_Inode inode;
+    int error;
+    error = rinfs_xattr_set_arguments_valid(
+        mount, name, name_length, value, value_length, flags, 0, NULL, NULL);
+    if (error != RINFS_OK) return error;
+    error = rinfs_mount_operation_scope_begin(mount, &operation);
+    if (error != RINFS_OK) return error;
+    error = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (error != RINFS_OK)
+        return rinfs_mount_operation_scope_finish(&operation, error);
+    error = rinfs_mount_prepare_write(mount);
+    if (error == RINFS_OK)
+        error = rinfs_inode_read_internal(mount, ino, &inode);
+    if (error == RINFS_OK && inode.i_xattr_block == 0u &&
+        (flags & RINFS_XATTR_REPLACE) == 0u &&
+        value_length <= mount->sb.s_block_size -
+            RINFS_XATTR_HEADER_BYTES - RINFS_XATTR_RECORD_BYTES -
+            name_length) {
+        uint64_t block_units = mount->sb.s_block_size / RINFS_SECTOR_SIZE;
+        error = rinfs_quota_reserve_inode_blocks_locked(
+            mount, &inode, block_units);
+    }
+    if (error == RINFS_OK)
+        error = rinfs_xattr_set_flags_internal(
+            mount, ino, name, name_length, value, value_length, flags,
+            0, 0u, 0, 0u, 0u, 0);
+    error = (int)rinfs_volume_operation_scope_finish_mutation(
+        &volume_operation, error);
+    return rinfs_mount_operation_scope_finish(&operation, error);
 }
 
 int rinfs_xattr_set_flags_layerfs_directory_overlay(
@@ -11877,9 +12739,36 @@ int rinfs_xattr_set_flags_layerfs_directory_overlay(
         rinfs_memcmp(name, default_acl_name, sizeof(default_acl_name) - 1u) !=
             0)
         return RINFS_ERR_INVAL;
-    return rinfs_xattr_set_flags_internal(
-        mount, ino, name, name_length, value, value_length, flags,
-        0, 0u, 0, 0u, 0u, 1);
+    int error = rinfs_xattr_set_arguments_valid(
+        mount, name, name_length, value, value_length, flags, 1, NULL, NULL);
+    if (error != RINFS_OK) return error;
+    RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
+    RinFS_Inode inode;
+    error = rinfs_mount_operation_scope_begin(mount, &operation);
+    if (error != RINFS_OK) return error;
+    error = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (error != RINFS_OK)
+        return rinfs_mount_operation_scope_finish(&operation, error);
+    error = rinfs_mount_prepare_write(mount);
+    if (error == RINFS_OK)
+        error = rinfs_inode_read_internal(mount, ino, &inode);
+    if (error == RINFS_OK && inode.i_xattr_block == 0u &&
+        (flags & RINFS_XATTR_REPLACE) == 0u &&
+        value_length <= mount->sb.s_block_size -
+            RINFS_XATTR_HEADER_BYTES - RINFS_XATTR_RECORD_BYTES -
+            name_length) {
+        uint64_t block_units = mount->sb.s_block_size / RINFS_SECTOR_SIZE;
+        error = rinfs_quota_reserve_inode_blocks_locked(
+            mount, &inode, block_units);
+    }
+    if (error == RINFS_OK)
+        error = rinfs_xattr_set_flags_internal(
+            mount, ino, name, name_length, value, value_length, flags,
+            0, 0u, 0, 0u, 0u, 1);
+    error = (int)rinfs_volume_operation_scope_finish_mutation(
+        &volume_operation, error);
+    return rinfs_mount_operation_scope_finish(&operation, error);
 }
 
 static int rinfs_inode_read_unscoped(RinFS_Mount* mount, uint64_t ino,
@@ -11889,6 +12778,7 @@ int rinfs_inode_set_mode(RinFS_Mount* mount, uint64_t ino,
                          uint32_t mode) {
     static const char access_name[] = "system.posix_acl_access";
     RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
     RinFS_ContentLeaseNode* inode_lease = NULL;
     RinFS_Inode observed;
     RinFS_Inode current;
@@ -11902,10 +12792,12 @@ int rinfs_inode_set_mode(RinFS_Mount* mount, uint64_t ino,
         return RINFS_ERR_INVAL;
     result = rinfs_mount_operation_scope_begin(mount, &operation);
     if (result != RINFS_OK) return result;
-    result = rinfs_inode_read(mount, ino, &observed);
+    result = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (result != RINFS_OK) goto done;
+    result = rinfs_inode_read_internal(mount, ino, &observed);
     if (result != RINFS_OK) goto done;
     observed_generation = observed.i_generation;
-    result = rinfs_xattr_get(
+    result = rinfs_xattr_get_internal(
         mount, ino, access_name, (uint32_t)sizeof(access_name) - 1u,
         NULL, 0u, &acl_size);
     if (result == RINFS_ERR_NOENT) {
@@ -11923,7 +12815,7 @@ int rinfs_inode_set_mode(RinFS_Mount* mount, uint64_t ino,
         }
         current.i_mode = (current.i_mode & ~07777u) | (mode & 07777u);
         rinfs_touch_changed(&current);
-        result = rinfs_inode_write(mount, ino, &current);
+        result = rinfs_inode_write_internal(mount, ino, &current);
         goto done;
     }
     if (result != RINFS_ERR_NOSPC || acl_size == 0u ||
@@ -11936,7 +12828,7 @@ int rinfs_inode_set_mode(RinFS_Mount* mount, uint64_t ino,
         result = RINFS_ERR_NOMEM;
         goto done;
     }
-    result = rinfs_xattr_get(
+    result = rinfs_xattr_get_internal(
         mount, ino, access_name, (uint32_t)sizeof(access_name) - 1u,
         acl, acl_size, &acl_size);
     if (result == RINFS_OK && !rinfs_posix_acl_wire_chmod(
@@ -11954,6 +12846,8 @@ done:
             mount, ino, observed_generation, lease_generation, 1);
         if (release_error != RINFS_OK) result = release_error;
     }
+    result = (int)rinfs_volume_operation_scope_finish_mutation(
+        &volume_operation, result);
     {
         int scope_error = rinfs_mount_operation_scope_end(&operation);
         return scope_error == RINFS_OK ? result : scope_error;
@@ -11974,9 +12868,10 @@ static void rinfs_xattr_output_clear(void* output, uint32_t capacity) {
         rinfs_memset(output, 0, clear_size);
 }
 
-int rinfs_xattr_get(RinFS_Mount* mount, uint64_t ino, const char* name,
-                    uint32_t name_length, void* value,
-                    uint32_t value_capacity, uint32_t* value_length_out) {
+static int rinfs_xattr_get_internal(
+    RinFS_Mount* mount, uint64_t ino, const char* name,
+    uint32_t name_length, void* value, uint32_t value_capacity,
+    uint32_t* value_length_out) {
     RinFS_MountOperationScope operation = {0};
     RinFS_ContentLeaseNode* inode_lease = NULL;
     RinFS_Inode inode;
@@ -11992,13 +12887,13 @@ int rinfs_xattr_get(RinFS_Mount* mount, uint64_t ino, const char* name,
         !rinfs_xattr_name_valid(name, name_length)) return RINFS_ERR_INVAL;
     result = rinfs_mount_operation_scope_begin(mount, &operation);
     if (result != RINFS_OK) return result;
-    result = rinfs_inode_read(mount, ino, &inode);
+    result = rinfs_inode_read_internal(mount, ino, &inode);
     if (result != RINFS_OK) goto done;
     observed_generation = inode.i_generation;
     result = rinfs_content_lease_acquire(
         mount, ino, observed_generation, 0, &inode_lease, &lease_token);
     if (result != RINFS_OK) goto done;
-    result = rinfs_inode_read(mount, ino, &inode);
+    result = rinfs_inode_read_internal(mount, ino, &inode);
     if (result != RINFS_OK) goto done;
     if (inode.i_generation != observed_generation) {
         result = RINFS_ERR_STALE;
@@ -12048,8 +12943,9 @@ done:
     }
 }
 
-int rinfs_xattr_list(RinFS_Mount* mount, uint64_t ino, char* output,
-                     uint32_t output_capacity, uint32_t* output_length_out) {
+static int rinfs_xattr_list_internal(
+    RinFS_Mount* mount, uint64_t ino, char* output,
+    uint32_t output_capacity, uint32_t* output_length_out) {
     RinFS_MountOperationScope operation = {0};
     RinFS_ContentLeaseNode* inode_lease = NULL;
     RinFS_Inode inode;
@@ -12066,13 +12962,13 @@ int rinfs_xattr_list(RinFS_Mount* mount, uint64_t ino, char* output,
     if (mount == NULL || !mount->mounted) return RINFS_ERR_INVAL;
     result = rinfs_mount_operation_scope_begin(mount, &operation);
     if (result != RINFS_OK) return result;
-    result = rinfs_inode_read(mount, ino, &inode);
+    result = rinfs_inode_read_internal(mount, ino, &inode);
     if (result != RINFS_OK) goto done;
     observed_generation = inode.i_generation;
     result = rinfs_content_lease_acquire(
         mount, ino, observed_generation, 0, &inode_lease, &lease_token);
     if (result != RINFS_OK) goto done;
-    result = rinfs_inode_read(mount, ino, &inode);
+    result = rinfs_inode_read_internal(mount, ino, &inode);
     if (result != RINFS_OK) goto done;
     if (inode.i_generation != observed_generation) {
         result = RINFS_ERR_STALE;
@@ -12136,9 +13032,70 @@ done:
     }
 }
 
+int rinfs_xattr_list(RinFS_Mount* mount, uint64_t ino, char* output,
+                     uint32_t output_capacity, uint32_t* output_length_out) {
+    RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
+    int result;
+    rinfs_xattr_output_clear(output, output_capacity);
+    if (output_length_out != NULL) *output_length_out = 0u;
+    if (mount == NULL || !mount->mounted) return RINFS_ERR_INVAL;
+    result = rinfs_mount_operation_scope_begin(mount, &operation);
+    if (result != RINFS_OK) return result;
+    result = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (result != RINFS_OK) {
+        result = rinfs_mount_operation_scope_finish(&operation, result);
+        rinfs_xattr_output_clear(output, output_capacity);
+        if (output_length_out != NULL) *output_length_out = 0u;
+        return result;
+    }
+    result = rinfs_xattr_list_internal(
+        mount, ino, output, output_capacity, output_length_out);
+    result = (int)rinfs_volume_operation_scope_finish(
+        &volume_operation, result);
+    result = rinfs_mount_operation_scope_finish(&operation, result);
+    if (result != RINFS_OK && result != RINFS_ERR_NOSPC) {
+        rinfs_xattr_output_clear(output, output_capacity);
+        if (output_length_out != NULL) *output_length_out = 0u;
+    }
+    return result;
+}
+
+int rinfs_xattr_get(RinFS_Mount* mount, uint64_t ino, const char* name,
+                    uint32_t name_length, void* value,
+                    uint32_t value_capacity, uint32_t* value_length_out) {
+    RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
+    int result;
+    rinfs_xattr_output_clear(value, value_capacity);
+    if (value_length_out != NULL) *value_length_out = 0u;
+    if (mount == NULL || !mount->mounted) return RINFS_ERR_INVAL;
+    result = rinfs_mount_operation_scope_begin(mount, &operation);
+    if (result != RINFS_OK) return result;
+    result = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (result != RINFS_OK) {
+        result = rinfs_mount_operation_scope_finish(&operation, result);
+        rinfs_xattr_output_clear(value, value_capacity);
+        if (value_length_out != NULL) *value_length_out = 0u;
+        return result;
+    }
+    result = rinfs_xattr_get_internal(
+        mount, ino, name, name_length, value, value_capacity,
+        value_length_out);
+    result = (int)rinfs_volume_operation_scope_finish(
+        &volume_operation, result);
+    result = rinfs_mount_operation_scope_finish(&operation, result);
+    if (result != RINFS_OK && result != RINFS_ERR_NOSPC) {
+        rinfs_xattr_output_clear(value, value_capacity);
+        if (value_length_out != NULL) *value_length_out = 0u;
+    }
+    return result;
+}
+
 int rinfs_xattr_remove(RinFS_Mount* mount, uint64_t ino, const char* name,
                        uint32_t name_length) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
     RinFS_ContentLeaseNode* inode_lease = NULL;
     RinFS_Inode inode;
     uint8_t* block = NULL;
@@ -12155,15 +13112,17 @@ int rinfs_xattr_remove(RinFS_Mount* mount, uint64_t ino, const char* name,
         !rinfs_xattr_name_valid(name, name_length)) return RINFS_ERR_INVAL;
     result = rinfs_mount_operation_scope_begin(mount, &operation);
     if (result != RINFS_OK) return result;
+    result = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (result != RINFS_OK) goto done;
     result = rinfs_mount_prepare_write(mount);
     if (result != RINFS_OK) goto done;
-    result = rinfs_inode_read(mount, ino, &inode);
+    result = rinfs_inode_read_internal(mount, ino, &inode);
     if (result != RINFS_OK) goto done;
     observed_generation = inode.i_generation;
     result = rinfs_content_lease_acquire(
         mount, ino, observed_generation, 1, &inode_lease, &lease_token);
     if (result != RINFS_OK) goto done;
-    result = rinfs_inode_read(mount, ino, &inode);
+    result = rinfs_inode_read_internal(mount, ino, &inode);
     if (result != RINFS_OK) goto done;
     if (inode.i_generation != observed_generation) {
         result = RINFS_ERR_STALE;
@@ -12209,6 +13168,8 @@ done:
             mount, ino, observed_generation, lease_token, 1);
         if (lease_error != RINFS_OK) result = lease_error;
     }
+    result = (int)rinfs_volume_operation_scope_finish_mutation(
+        &volume_operation, result);
     {
         int release_error = rinfs_mount_operation_scope_end(&operation);
         return release_error == RINFS_OK ? result : release_error;
@@ -12219,25 +13180,81 @@ int rinfs_xattr_copy(RinFS_Mount* source_mount, uint64_t source_ino,
                      RinFS_Mount* destination_mount,
                      uint64_t destination_ino) {
     RinFS_MountOperationPairScope operation = {0};
+    RinFS_VolumeOperationScope source_volume = {0};
+    RinFS_VolumeOperationScope destination_volume = {0};
     RinFS_Inode source;
     RinFS_Inode destination;
     uint8_t* source_block = NULL;
     uint8_t* destination_block = NULL;
     uint32_t bytes_used;
+    int same_volume;
+    int source_volume_first = 0;
+    int mutation_started = 0;
     int result;
     if (source_mount == NULL || destination_mount == NULL ||
         !source_mount->mounted || !destination_mount->mounted ||
         destination_mount->readonly) return RINFS_ERR_INVAL;
-    if (source_mount == destination_mount && source_ino == destination_ino)
-        return RINFS_OK;
+    same_volume = source_mount->dev_id == destination_mount->dev_id &&
+        source_mount->dev_offset == destination_mount->dev_offset;
+    if (same_volume && source_ino == destination_ino) return RINFS_OK;
     result = rinfs_mount_operation_pair_scope_begin(
         source_mount, destination_mount, &operation);
     if (result != RINFS_OK) return result;
-    result = rinfs_inode_read(source_mount, source_ino, &source);
+    if (same_volume) {
+        result = rinfs_volume_operation_scope_begin(
+            destination_mount, &destination_volume);
+        if (result != RINFS_OK) goto done;
+        /* One gate protects both aliases of this volume. Synchronize the
+         * source alias too, since the copy reads through its mount-local
+         * inode cache after acquiring the destination alias's gate. */
+        if (source_mount != destination_mount &&
+            source_mount->volume_cache_generation !=
+                destination_volume.lock->cache_generation) {
+            result = rinfs_inode_cache_invalidate(source_mount, 0u);
+            if (result != RINFS_OK) goto done;
+            source_mount->volume_cache_generation =
+                destination_volume.lock->cache_generation;
+        }
+    } else {
+        source_volume_first = source_mount->dev_id < destination_mount->dev_id ||
+            (source_mount->dev_id == destination_mount->dev_id &&
+             source_mount->dev_offset < destination_mount->dev_offset);
+        {
+            RinFS_Mount* first_mount = source_volume_first
+                ? source_mount : destination_mount;
+            RinFS_VolumeOperationScope* first_scope = source_volume_first
+                ? &source_volume : &destination_volume;
+            RinFS_Mount* second_mount = source_volume_first
+                ? destination_mount : source_mount;
+            RinFS_VolumeOperationScope* second_scope = source_volume_first
+                ? &destination_volume : &source_volume;
+            result = rinfs_volume_operation_scope_begin(
+                first_mount, first_scope);
+            if (result != RINFS_OK) goto done;
+            result = rinfs_volume_operation_scope_begin(
+                second_mount, second_scope);
+            if (result != RINFS_OK) goto done;
+        }
+    }
+    result = rinfs_mount_prepare_write(destination_mount);
     if (result != RINFS_OK) goto done;
-    result = rinfs_inode_read(destination_mount, destination_ino, &destination);
+    result = rinfs_inode_read_internal(source_mount, source_ino, &source);
     if (result != RINFS_OK) goto done;
+    result = rinfs_inode_read_internal(destination_mount, destination_ino, &destination);
+    if (result != RINFS_OK) goto done;
+    if (source.i_xattr_block != 0u && destination.i_xattr_block == 0u) {
+        uint64_t block_units =
+            destination_mount->sb.s_block_size / RINFS_SECTOR_SIZE;
+        /* Quota grace metadata can itself update the root xattr block, so
+         * treat this reservation as a possible mutation for generation
+         * invalidation even if a later copy step fails. */
+        mutation_started = 1;
+        result = rinfs_quota_reserve_inode_blocks_locked(
+            destination_mount, &destination, block_units);
+        if (result != RINFS_OK) goto done;
+    }
     if (source.i_xattr_block == 0u) {
+        mutation_started = 1;
         result = rinfs_xattr_commit_block(
             destination_mount, destination_ino, &destination, 0u, NULL);
         goto done;
@@ -12292,11 +13309,13 @@ int rinfs_xattr_copy(RinFS_Mount* source_mount, uint64_t source_ino,
                                 (destination.i_mode & ~0777u) |
                                 rinfs_posix_acl_wire_mode(
                                     acl, acl_value_size);
+                            mutation_started = 1;
                             result = rinfs_xattr_publish_buffer(
                                 destination_mount, destination_ino,
                                 &destination, destination_block);
                         }
                     } else if (acl_result == RINFS_ERR_NOENT) {
+                        mutation_started = 1;
                         result = rinfs_xattr_publish_buffer(
                             destination_mount, destination_ino,
                             &destination, destination_block);
@@ -12310,6 +13329,29 @@ int rinfs_xattr_copy(RinFS_Mount* source_mount, uint64_t source_ino,
 done:
     if (destination_block) rinfs_free(destination_block);
     if (source_block) rinfs_free(source_block);
+    if (same_volume) {
+        result = (int)(mutation_started
+            ? rinfs_volume_operation_scope_finish_mutation(
+                &destination_volume, result)
+            : rinfs_volume_operation_scope_finish(
+                &destination_volume, result));
+    } else if (source_volume_first) {
+        result = (int)(mutation_started
+            ? rinfs_volume_operation_scope_finish_mutation(
+                &destination_volume, result)
+            : rinfs_volume_operation_scope_finish(
+                &destination_volume, result));
+        result = (int)rinfs_volume_operation_scope_finish(
+            &source_volume, result);
+    } else {
+        result = (int)rinfs_volume_operation_scope_finish(
+            &source_volume, result);
+        result = (int)(mutation_started
+            ? rinfs_volume_operation_scope_finish_mutation(
+                &destination_volume, result)
+            : rinfs_volume_operation_scope_finish(
+                &destination_volume, result));
+    }
     {
         int release_error = rinfs_mount_operation_pair_scope_end(&operation);
         return release_error == RINFS_OK ? result : release_error;
@@ -12330,9 +13372,9 @@ static int rinfs_posix_acl_inherit_default(
     if (!mount || !child_inode || parent_ino == 0u || child_ino == 0u)
         return RINFS_ERR_INVAL;
     if (child_type == RINFS_FT_LNK) return RINFS_OK;
-    result = rinfs_inode_read(mount, parent_ino, &parent_inode);
+    result = rinfs_inode_read_internal(mount, parent_ino, &parent_inode);
     if (result != RINFS_OK) return result;
-    result = rinfs_xattr_get(
+    result = rinfs_xattr_get_internal(
         mount, parent_ino, default_name,
         (uint32_t)sizeof(default_name) - 1u, NULL, 0u, &default_size);
     if (result == RINFS_ERR_NOENT) return RINFS_OK;
@@ -12345,7 +13387,7 @@ static int rinfs_posix_acl_inherit_default(
         result = RINFS_ERR_NOMEM;
         goto inherit_done;
     }
-    result = rinfs_xattr_get(
+    result = rinfs_xattr_get_internal(
         mount, parent_ino, default_name,
         (uint32_t)sizeof(default_name) - 1u, default_acl, default_size,
         &default_size);
@@ -12353,6 +13395,12 @@ static int rinfs_posix_acl_inherit_default(
     if (!rinfs_posix_acl_wire_valid(default_acl, default_size, 1)) {
         result = RINFS_ERR_CORRUPT;
         goto inherit_done;
+    }
+    if (child_inode->i_xattr_block == 0u) {
+        uint64_t block_units = mount->sb.s_block_size / RINFS_SECTOR_SIZE;
+        result = rinfs_quota_reserve_inode_blocks_locked(
+            mount, child_inode, block_units);
+        if (result != RINFS_OK) goto inherit_done;
     }
     rinfs_memcpy(access_acl, default_acl, default_size);
     for (uint32_t index = 0u;
@@ -12374,19 +13422,19 @@ static int rinfs_posix_acl_inherit_default(
     }
     inherited_mode = (child_inode->i_mode & ~0777u) |
                      rinfs_posix_acl_wire_mode(access_acl, default_size);
-    result = rinfs_xattr_set_flags(
+    result = rinfs_xattr_set_flags_internal(
         mount, child_ino, access_name,
         (uint32_t)sizeof(access_name) - 1u, access_acl, default_size,
-        RINFS_XATTR_CREATE);
+        RINFS_XATTR_CREATE, 0, 0u, 0, 0u, 0u, 0);
     if (result != RINFS_OK) goto inherit_done;
     if (child_type == RINFS_FT_DIR) {
-        result = rinfs_xattr_set_flags(
+        result = rinfs_xattr_set_flags_internal(
             mount, child_ino, default_name,
             (uint32_t)sizeof(default_name) - 1u, default_acl, default_size,
-            RINFS_XATTR_CREATE);
+            RINFS_XATTR_CREATE, 0, 0u, 0, 0u, 0u, 0);
         if (result != RINFS_OK) goto inherit_done;
     }
-    result = rinfs_inode_read(mount, child_ino, child_inode);
+    result = rinfs_inode_read_internal(mount, child_ino, child_inode);
     if (result == RINFS_OK) child_inode->i_mode = inherited_mode;
 inherit_done:
     if (access_acl) rinfs_free(access_acl);
@@ -12399,28 +13447,91 @@ int rinfs_inode_copy_persistent_flags(RinFS_Mount* source_mount,
                                       RinFS_Mount* destination_mount,
                                       uint64_t destination_ino) {
     RinFS_MountOperationPairScope operation = {0};
+    RinFS_VolumeOperationScope source_volume = {0};
+    RinFS_VolumeOperationScope destination_volume = {0};
     RinFS_Inode source;
     RinFS_Inode destination;
+    int same_volume;
+    int source_volume_first = 0;
+    int mutation_started = 0;
     int result;
     if (source_mount == NULL || destination_mount == NULL ||
         !source_mount->mounted || !destination_mount->mounted ||
         destination_mount->readonly) return RINFS_ERR_INVAL;
-    if (source_mount == destination_mount && source_ino == destination_ino)
-        return RINFS_OK;
+    same_volume = source_mount->dev_id == destination_mount->dev_id &&
+        source_mount->dev_offset == destination_mount->dev_offset;
+    if (same_volume && source_ino == destination_ino) return RINFS_OK;
     result = rinfs_mount_operation_pair_scope_begin(
         source_mount, destination_mount, &operation);
     if (result != RINFS_OK) return result;
-    result = rinfs_inode_read(source_mount, source_ino, &source);
+    if (same_volume) {
+        result = rinfs_volume_operation_scope_begin(
+            destination_mount, &destination_volume);
+        if (result != RINFS_OK) goto done;
+        if (source_mount != destination_mount &&
+            source_mount->volume_cache_generation !=
+                destination_volume.lock->cache_generation) {
+            result = rinfs_inode_cache_invalidate(source_mount, 0u);
+            if (result != RINFS_OK) goto done;
+            source_mount->volume_cache_generation =
+                destination_volume.lock->cache_generation;
+        }
+    } else {
+        source_volume_first = source_mount->dev_id < destination_mount->dev_id ||
+            (source_mount->dev_id == destination_mount->dev_id &&
+             source_mount->dev_offset < destination_mount->dev_offset);
+        {
+            RinFS_Mount* first_mount = source_volume_first
+                ? source_mount : destination_mount;
+            RinFS_VolumeOperationScope* first_scope = source_volume_first
+                ? &source_volume : &destination_volume;
+            RinFS_Mount* second_mount = source_volume_first
+                ? destination_mount : source_mount;
+            RinFS_VolumeOperationScope* second_scope = source_volume_first
+                ? &destination_volume : &source_volume;
+            result = rinfs_volume_operation_scope_begin(
+                first_mount, first_scope);
+            if (result != RINFS_OK) goto done;
+            result = rinfs_volume_operation_scope_begin(
+                second_mount, second_scope);
+            if (result != RINFS_OK) goto done;
+        }
+    }
+    result = rinfs_inode_read_internal(source_mount, source_ino, &source);
     if (result != RINFS_OK) goto done;
-    result = rinfs_inode_read(destination_mount, destination_ino, &destination);
+    result = rinfs_inode_read_internal(destination_mount, destination_ino, &destination);
     if (result != RINFS_OK) goto done;
     destination.i_flags = (uint16_t)((destination.i_flags &
                                       ~RINFS_XATTR_FLAG_COPY_MASK) |
                                      (source.i_flags &
                                       RINFS_XATTR_FLAG_COPY_MASK));
     rinfs_touch_changed(&destination);
-    result = rinfs_inode_write(destination_mount, destination_ino, &destination);
+    mutation_started = 1;
+    result = rinfs_inode_write_internal(destination_mount, destination_ino, &destination);
 done:
+    if (same_volume) {
+        result = (int)(mutation_started
+            ? rinfs_volume_operation_scope_finish_mutation(
+                &destination_volume, result)
+            : rinfs_volume_operation_scope_finish(
+                &destination_volume, result));
+    } else if (source_volume_first) {
+        result = (int)(mutation_started
+            ? rinfs_volume_operation_scope_finish_mutation(
+                &destination_volume, result)
+            : rinfs_volume_operation_scope_finish(
+                &destination_volume, result));
+        result = (int)rinfs_volume_operation_scope_finish(
+            &source_volume, result);
+    } else {
+        result = (int)rinfs_volume_operation_scope_finish(
+            &source_volume, result);
+        result = (int)(mutation_started
+            ? rinfs_volume_operation_scope_finish_mutation(
+                &destination_volume, result)
+            : rinfs_volume_operation_scope_finish(
+                &destination_volume, result));
+    }
     {
         int release_error = rinfs_mount_operation_pair_scope_end(&operation);
         return release_error == RINFS_OK ? result : release_error;
@@ -12495,7 +13606,7 @@ static int rinfs_inode_read_unscoped(RinFS_Mount* mount, uint64_t ino,
             return unlock_error;
         }
     }
-    err = rinfs_block_read(mount, block, buf);
+    err = rinfs_block_read_internal(mount, block, buf);
     unlock_error = rinfs_inode_table_unlock_status(mount, block, err);
     if (unlock_error != RINFS_OK) {
         rinfs_free(buf);
@@ -12531,9 +13642,9 @@ static int rinfs_inode_read_cached_unscoped(
  * monotonic version/poison across stale metadata writers; 2 atomically clears
  * only a transient poison after matching generation+version; 3 merges only
  * atime into the current inode so a stale file handle cannot replace content. */
-static int rinfs_inode_write_internal(RinFS_Mount* mount, uint64_t ino,
-                                      const RinFS_Inode* inode,
-                                      int tracking_mode) {
+static int rinfs_inode_write_tracked(RinFS_Mount* mount, uint64_t ino,
+                                     const RinFS_Inode* inode,
+                                     int tracking_mode) {
     if (!mount || !mount->mounted || !inode) return RINFS_ERR_INVAL;
     if (mount->readonly) return RINFS_ERR_ROFS;
     if (ino == 0 || ino > mount->sb.s_inode_count) return RINFS_ERR_INVAL;
@@ -12557,7 +13668,7 @@ static int rinfs_inode_write_internal(RinFS_Mount* mount, uint64_t ino,
         rinfs_free(buf);
         return err;
     }
-    err = rinfs_block_read(mount, block, buf);
+    err = rinfs_block_read_internal(mount, block, buf);
     if (err != RINFS_OK) {
         err = rinfs_inode_table_unlock_status(mount, block, err);
         rinfs_free(buf);
@@ -12720,7 +13831,7 @@ static int rinfs_inode_write_unscoped(RinFS_Mount* mount, uint64_t ino,
     }
     int err = rinfs_mount_prepare_write(mount);
     if (err != RINFS_OK) return err;
-    return rinfs_inode_write_internal(mount, ino, inode, 1);
+    return rinfs_inode_write_tracked(mount, ino, inode, 1);
 }
 
 /* Content mutations already hold the inode writer lease and have published
@@ -12728,7 +13839,7 @@ static int rinfs_inode_write_unscoped(RinFS_Mount* mount, uint64_t ino,
  * the byte-stream block map/size while retaining that monotonic proof. */
 static int rinfs_inode_write_content(RinFS_Mount* mount, uint64_t ino,
                                      const RinFS_Inode* inode) {
-    return rinfs_inode_write_internal(mount, ino, inode, 4);
+    return rinfs_inode_write_tracked(mount, ino, inode, 4);
 }
 
 static int rinfs_inode_content_tracking_unscoped(
@@ -12800,7 +13911,7 @@ static int rinfs_content_mutation_begin(RinFS_Mount* mount, uint64_t ino,
         ino > mount->sb.s_inode_count) return rinfs_content_unlock_status((RINFS_ERR_INVAL), content_unlock_error);
     rinfs_memset(mutation, 0, sizeof(*mutation));
     for (;;) {
-        err = rinfs_inode_read(mount, ino, &observed);
+        err = rinfs_inode_read_internal(mount, ino, &observed);
         if (err != RINFS_OK) return rinfs_content_unlock_status((err), content_unlock_error);
         if ((observed.i_mode >> 12u) != expected_type)
             return rinfs_content_unlock_status((RINFS_ERR_INVAL), content_unlock_error);
@@ -12808,7 +13919,7 @@ static int rinfs_content_mutation_begin(RinFS_Mount* mount, uint64_t ino,
             mount, ino, observed.i_generation, 1, &mutation->lease,
             &mutation->lease_generation);
         if (err != RINFS_OK) return rinfs_content_unlock_status((err), content_unlock_error);
-        err = rinfs_inode_read(mount, ino, &mutation->inode);
+        err = rinfs_inode_read_internal(mount, ino, &mutation->inode);
         if (err == RINFS_OK &&
             mutation->inode.i_generation == observed.i_generation &&
             (mutation->inode.i_mode >> 12u) == expected_type) {
@@ -12849,11 +13960,11 @@ static int rinfs_content_mutation_prepare(RinFS_ContentMutation* mutation) {
                                         mutation->prepared_version);
     rinfs_inode_content_state_set_raw(
         &mutation->inode, RINFS_CONTENT_STATE_UNCERTAIN);
-    err = rinfs_inode_write(mutation->mount, mutation->inode_num,
+    err = rinfs_inode_write_internal(mutation->mount, mutation->inode_num,
                             &mutation->inode);
     if (err == RINFS_OK) err = disk_flush(mutation->mount);
     if (err == RINFS_OK)
-        err = rinfs_inode_read(mutation->mount, mutation->inode_num, &verify);
+        err = rinfs_inode_read_internal(mutation->mount, mutation->inode_num, &verify);
     if (err == RINFS_OK &&
         (verify.i_generation != mutation->inode_generation ||
          rinfs_inode_content_version_raw(&verify) !=
@@ -12888,7 +13999,7 @@ static void rinfs_content_mutation_poison(RinFS_ContentMutation* mutation) {
     int err;
     if (!mutation || !mutation->active || !mutation->data_started ||
         !rinfs_mount_has_content_versions(mutation->mount)) return;
-    err = rinfs_inode_read(mutation->mount, mutation->inode_num, &current);
+    err = rinfs_inode_read_internal(mutation->mount, mutation->inode_num, &current);
     if (err == RINFS_OK &&
         current.i_generation == mutation->inode_generation) {
         if (rinfs_inode_content_version_raw(&current) <
@@ -12899,12 +14010,12 @@ static void rinfs_content_mutation_poison(RinFS_ContentMutation* mutation) {
         state = rinfs_inode_content_state_raw(&current) |
                 RINFS_CONTENT_STATE_UNCERTAIN;
         rinfs_inode_content_state_set_raw(&current, state);
-        err = rinfs_inode_write(mutation->mount, mutation->inode_num,
+        err = rinfs_inode_write_internal(mutation->mount, mutation->inode_num,
                                 &current);
     }
     if (err == RINFS_OK) err = disk_flush(mutation->mount);
     if (err == RINFS_OK)
-        err = rinfs_inode_read(mutation->mount, mutation->inode_num, &verify);
+        err = rinfs_inode_read_internal(mutation->mount, mutation->inode_num, &verify);
     if (err != RINFS_OK || verify.i_generation != mutation->inode_generation ||
         (rinfs_inode_content_state_raw(&verify) &
          RINFS_CONTENT_STATE_UNCERTAIN) == 0u) {
@@ -12928,7 +14039,7 @@ static int rinfs_content_mutation_finalize(
         return RINFS_OK;
     err = disk_flush(mutation->mount);
     if (err == RINFS_OK)
-        err = rinfs_inode_read(mutation->mount, mutation->inode_num, &verify);
+        err = rinfs_inode_read_internal(mutation->mount, mutation->inode_num, &verify);
     if (err == RINFS_OK &&
         (verify.i_generation != mutation->inode_generation ||
          rinfs_inode_content_version_raw(&verify) !=
@@ -12950,11 +14061,11 @@ static int rinfs_content_mutation_finalize(
         mutation->inode = verify;
         return RINFS_OK;
     }
-    err = rinfs_inode_write_internal(mutation->mount, mutation->inode_num,
-                                     &verify, 2);
+    err = rinfs_inode_write_tracked(mutation->mount, mutation->inode_num,
+                                    &verify, 2);
     if (err == RINFS_OK) err = disk_flush(mutation->mount);
     if (err == RINFS_OK)
-        err = rinfs_inode_read(mutation->mount, mutation->inode_num, &verify);
+        err = rinfs_inode_read_internal(mutation->mount, mutation->inode_num, &verify);
     if (err != RINFS_OK || verify.i_generation != mutation->inode_generation ||
         rinfs_inode_content_version_raw(&verify) !=
             mutation->prepared_version ||
@@ -13066,6 +14177,7 @@ static int rinfs_inode_set_times_internal(
     const RinFS_InodeTimestamp* write,
     int exact_precision, RinFS_Inode* committed_inode) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
     RinFS_Inode candidate;
     int result;
     if (committed_inode)
@@ -13089,6 +14201,8 @@ static int rinfs_inode_set_times_internal(
     }
     result = rinfs_mount_operation_scope_begin(mount, &operation);
     if (result != RINFS_OK) return result;
+    result = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (result != RINFS_OK) goto done;
     if (!mount->mounted) {
         result = RINFS_ERR_INVAL;
         goto done;
@@ -13099,7 +14213,7 @@ static int rinfs_inode_set_times_internal(
     }
     result = rinfs_mount_prepare_write(mount);
     if (result != RINFS_OK) goto done;
-    result = rinfs_inode_read(mount, ino, &candidate);
+    result = rinfs_inode_read_internal(mount, ino, &candidate);
     if (result != RINFS_OK) goto done;
     if (rinfs_mount_has_nanotimes(mount) &&
         !rinfs_inode_time_metadata_valid(mount, &candidate)) {
@@ -13131,9 +14245,11 @@ static int rinfs_inode_set_times_internal(
         rinfs_inode_time_metadata_mark(&candidate, valid_mask);
     }
     rinfs_touch_changed(&candidate);
-    result = rinfs_inode_write(mount, ino, &candidate);
+    result = rinfs_inode_write_internal(mount, ino, &candidate);
     if (result == RINFS_OK) *committed_inode = candidate;
 done:
+    result = (int)rinfs_volume_operation_scope_finish_mutation(
+        &volume_operation, result);
     {
         int release_error = rinfs_mount_operation_scope_end(&operation);
         if (release_error != RINFS_OK) result = release_error;
@@ -13195,7 +14311,7 @@ static int rinfs_journal_blocks(RinFS_Mount* mount, uint64_t blocks[2],
         mount->sb.s_journal_size != slot_count) {
         return RINFS_ERR_CORRUPT;
     }
-    int err = rinfs_inode_read(mount, RINFS_INODE_JOURNAL, &inode);
+    int err = rinfs_inode_read_internal(mount, RINFS_INODE_JOURNAL, &inode);
     if (err != RINFS_OK) return err;
     if ((inode.i_mode >> 12) != RINFS_FT_REG ||
         inode.i_size != (uint64_t)slot_count * mount->sb.s_block_size) {
@@ -13258,7 +14374,7 @@ static int rinfs_journal_load(RinFS_Mount* mount, RinFS_RenameJournal* record,
     for (uint32_t slot = 0u; slot < count; ++slot) {
         RinFS_RenameJournal candidate;
         int state;
-        err = rinfs_block_read(mount, blocks[slot], buffer);
+        err = rinfs_block_read_internal(mount, blocks[slot], buffer);
         if (err != RINFS_OK) break;
         rinfs_memcpy(&candidate, buffer, sizeof(candidate));
         state = rinfs_journal_record_state(&candidate);
@@ -13288,7 +14404,7 @@ static int rinfs_journal_write_slot(RinFS_Mount* mount, uint64_t block,
     if (err != RINFS_OK) return err;
     observed = (uint8_t*)rinfs_malloc(mount->sb.s_block_size);
     if (!observed) return RINFS_ERR_NOMEM;
-    err = rinfs_block_read(mount, block, observed);
+    err = rinfs_block_read_internal(mount, block, observed);
     if (err == RINFS_OK &&
         rinfs_memcmp(observed, buffer, mount->sb.s_block_size) != 0) {
         err = RINFS_ERR_IO;
@@ -13390,7 +14506,7 @@ static int rinfs_resize_journal_load(RinFS_Mount* mount,
     for (uint32_t slot = 0u; slot < count; ++slot) {
         RinFS_ResizeJournal candidate;
         int state;
-        err = rinfs_block_read(mount, blocks[slot], buffer);
+        err = rinfs_block_read_internal(mount, blocks[slot], buffer);
         if (err != RINFS_OK) break;
         rinfs_memcpy(&candidate, buffer, sizeof(candidate));
         state = rinfs_resize_record_state(&candidate);
@@ -13520,7 +14636,7 @@ static int rinfs_journal_begin_rmdir(RinFS_Mount* mount,
 }
 
 static int rinfs_journal_finish(RinFS_Mount* mount) {
-    int err = rinfs_sync(mount);
+    int err = rinfs_sync_internal(mount);
     if (err == RINFS_OK) err = rinfs_journal_clear(mount);
     if (err != RINFS_OK && mount)
         rinfs_mount_recovery_fence(
@@ -13551,7 +14667,7 @@ static int rinfs_inode_bitmap_test(RinFS_Mount* mount, uint64_t ino,
     bitmap = (uint8_t*)rinfs_malloc(block_size);
     if (!bitmap) return RINFS_ERR_NOMEM;
 
-    err = rinfs_block_read(mount, mount->sb.s_inode_bitmap + bitmap_block,
+    err = rinfs_block_read_internal(mount, mount->sb.s_inode_bitmap + bitmap_block,
                            bitmap);
     if (err == RINFS_OK) *allocated = (bitmap[byte_offset] & bit_mask) != 0;
     rinfs_free(bitmap);
@@ -13592,7 +14708,7 @@ static int rinfs_inode_alloc_unscoped(RinFS_Mount* mount, uint64_t* ino) {
     uint64_t bitmap_blocks = (mount->sb.s_inode_count + bits_per_block - 1) / bits_per_block;
     
     for (uint64_t bm_block = 0; bm_block < bitmap_blocks; bm_block++) {
-        int err = rinfs_block_read(mount, mount->sb.s_inode_bitmap + bm_block, bitmap);
+        int err = rinfs_block_read_internal(mount, mount->sb.s_inode_bitmap + bm_block, bitmap);
         if (err != RINFS_OK) {
             err = rinfs_inode_allocation_unlock_status(mount, err);
             rinfs_free(bitmap);
@@ -13619,7 +14735,7 @@ static int rinfs_inode_alloc_unscoped(RinFS_Mount* mount, uint64_t* ino) {
                         RinFS_Inode previous;
                         RinFS_Inode prepared;
                         RinFS_Inode verify;
-                        err = rinfs_inode_read(mount, inode_num, &previous);
+                        err = rinfs_inode_read_internal(mount, inode_num, &previous);
                         if (err != RINFS_OK) {
                             err = rinfs_inode_allocation_unlock_status(
                                 mount, err);
@@ -13636,11 +14752,11 @@ static int rinfs_inode_alloc_unscoped(RinFS_Mount* mount, uint64_t* ino) {
                         prepared.i_generation = previous.i_generation + 1u;
                         if (rinfs_mount_has_content_versions(mount))
                             rinfs_inode_content_version_set_raw(&prepared, 1u);
-                        err = rinfs_inode_write_internal(
+                        err = rinfs_inode_write_tracked(
                             mount, inode_num, &prepared, 0);
                         if (err == RINFS_OK) err = disk_flush(mount);
                         if (err == RINFS_OK)
-                            err = rinfs_inode_read(mount, inode_num, &verify);
+                            err = rinfs_inode_read_internal(mount, inode_num, &verify);
                         if (err != RINFS_OK ||
                             rinfs_memcmp(&prepared, &verify,
                                          sizeof(prepared)) != 0) {
@@ -13670,7 +14786,7 @@ static int rinfs_inode_alloc_unscoped(RinFS_Mount* mount, uint64_t* ino) {
                             bitmap);
                         if (err == RINFS_OK) err = disk_flush(mount);
                         if (err == RINFS_OK) {
-                            err = rinfs_block_read(
+                            err = rinfs_block_read_internal(
                                 mount,
                                 mount->sb.s_inode_bitmap + bm_block,
                                 bitmap);
@@ -13745,7 +14861,7 @@ static int rinfs_inode_free_under_lease(RinFS_Mount* mount, uint64_t ino,
         rinfs_free(bitmap);
         return err;
     }
-    err = rinfs_block_read(mount, mount->sb.s_inode_bitmap + bm_block, bitmap);
+    err = rinfs_block_read_internal(mount, mount->sb.s_inode_bitmap + bm_block, bitmap);
     if (err != RINFS_OK) {
         err = rinfs_inode_allocation_unlock_status(mount, err);
         rinfs_free(bitmap);
@@ -13757,7 +14873,7 @@ static int rinfs_inode_free_under_lease(RinFS_Mount* mount, uint64_t ino,
         rinfs_free(bitmap);
         return err;
     }
-    err = rinfs_inode_read(mount, ino, &previous_inode);
+    err = rinfs_inode_read_internal(mount, ino, &previous_inode);
     if (err != RINFS_OK || previous_inode.i_generation != inode_generation) {
         err = rinfs_inode_allocation_unlock_status(
             mount, err == RINFS_OK ? RINFS_ERR_STALE : err);
@@ -13776,9 +14892,9 @@ static int rinfs_inode_free_under_lease(RinFS_Mount* mount, uint64_t ino,
         rinfs_free(bitmap);
         return err;
     }
-    err = rinfs_inode_write_internal(mount, ino, &cleared_inode, 0);
+    err = rinfs_inode_write_tracked(mount, ino, &cleared_inode, 0);
     if (err == RINFS_OK) err = disk_flush(mount);
-    if (err == RINFS_OK) err = rinfs_inode_read(mount, ino, &verify);
+    if (err == RINFS_OK) err = rinfs_inode_read_internal(mount, ino, &verify);
     if (err != RINFS_OK ||
         rinfs_memcmp(&cleared_inode, &verify, sizeof(verify)) != 0) {
         int recovery_err =
@@ -13795,7 +14911,7 @@ static int rinfs_inode_free_under_lease(RinFS_Mount* mount, uint64_t ino,
     err = rinfs_block_write_unprepared(mount, mount->sb.s_inode_bitmap + bm_block, bitmap);
     if (err == RINFS_OK) err = disk_flush(mount);
     if (err == RINFS_OK) {
-        err = rinfs_block_read(mount, mount->sb.s_inode_bitmap + bm_block,
+        err = rinfs_block_read_internal(mount, mount->sb.s_inode_bitmap + bm_block,
                                bitmap);
         if (err == RINFS_OK && (bitmap[byte_off] & (1 << bit)) != 0)
             err = RINFS_ERR_IO;
@@ -13838,7 +14954,7 @@ static int rinfs_inode_free_unscoped(RinFS_Mount* mount, uint64_t ino) {
             write_error, content_unlock_error);
     if (ino < RINFS_INODE_FIRST || ino > mount->sb.s_inode_count)
         return rinfs_content_unlock_status((RINFS_ERR_INVAL), content_unlock_error);
-    err = rinfs_inode_read(mount, ino, &previous_inode);
+    err = rinfs_inode_read_internal(mount, ino, &previous_inode);
     if (err != RINFS_OK) return rinfs_content_unlock_status((err), content_unlock_error);
     err = rinfs_content_lease_acquire(mount, ino,
                                       previous_inode.i_generation, 1,
@@ -14020,7 +15136,7 @@ static int get_file_block(RinFS_Mount* mount, RinFS_Inode* inode,
     if (!pointers) return RINFS_ERR_NOMEM;
 
     for (uint32_t level = 0; level < depth; level++) {
-        err = rinfs_block_read(mount, current, pointers);
+        err = rinfs_block_read_internal(mount, current, pointers);
         if (err != RINFS_OK) {
             rinfs_free(pointers);
             return err;
@@ -14076,7 +15192,7 @@ static int rinfs_find_indirect_block(RinFS_Mount* mount, uint64_t tree_block,
     if (last >= pointers_per_block) return RINFS_ERR_CORRUPT;
     pointers = (uint64_t*)rinfs_malloc(mount->sb.s_block_size);
     if (!pointers) return RINFS_ERR_NOMEM;
-    err = rinfs_block_read(mount, tree_block, pointers);
+    err = rinfs_block_read_internal(mount, tree_block, pointers);
     if (err != RINFS_OK) {
         rinfs_free(pointers);
         return err;
@@ -14234,7 +15350,7 @@ static int rinfs_check_unique_directory_names(RinFS_Mount* mount,
             err = err == RINFS_OK ? RINFS_ERR_CORRUPT : err;
             goto out;
         }
-        err = rinfs_block_read(mount, physical, block);
+        err = rinfs_block_read_internal(mount, physical, block);
         if (err != RINFS_OK) goto out;
         for (uint32_t offset = 0; offset < mount->sb.s_block_size;) {
             const RinFS_DirEntry* entry =
@@ -14308,7 +15424,7 @@ static int rinfs_check_unique_directory_names(RinFS_Mount* mount,
             err = err == RINFS_OK ? RINFS_ERR_CORRUPT : err;
             goto out;
         }
-        err = rinfs_block_read(mount, physical, block);
+        err = rinfs_block_read_internal(mount, physical, block);
         if (err != RINFS_OK) goto out;
         for (uint32_t offset = 0; offset < mount->sb.s_block_size;) {
             const RinFS_DirEntry* entry =
@@ -14339,7 +15455,7 @@ static int rinfs_check_unique_directory_names(RinFS_Mount* mount,
                     if (candidate->hash == hash &&
                         candidate->name_length == entry->d_name_len) {
                         const RinFS_DirEntry* previous;
-                        err = rinfs_block_read(mount,
+                        err = rinfs_block_read_internal(mount,
                                                candidate->physical_block,
                                                comparison);
                         if (err != RINFS_OK) goto out;
@@ -14412,7 +15528,7 @@ static int rinfs_check_unique_directory_names(RinFS_Mount* mount,
             err = RINFS_ERR_CORRUPT;
             goto out;
         }
-        err = rinfs_block_read(mount, location->physical_block, block);
+        err = rinfs_block_read_internal(mount, location->physical_block, block);
         if (err != RINFS_OK) goto out;
         entry = (RinFS_DirEntry*)(block + location->block_offset);
         if (!rinfs_dirent_valid(mount, entry, location->block_offset,
@@ -14442,7 +15558,7 @@ out:
 }
 
 /* Materialize the allocator's already-durable, bitmap-published lifetime.
- * rinfs_inode_alloc() owns L+1/C=1 ordering; callers only add type/ownership
+ * rinfs_inode_alloc_internal() owns L+1/C=1 ordering; callers only add type/ownership
  * to that identity and must not consume another generation. */
 static int rinfs_prepare_new_inode(RinFS_Mount* mount, uint64_t ino,
                                    RinFS_Inode* inode) {
@@ -14451,7 +15567,7 @@ static int rinfs_prepare_new_inode(RinFS_Mount* mount, uint64_t ino,
     uint64_t content_version;
     int err;
     if (!mount || !inode) return RINFS_ERR_INVAL;
-    err = rinfs_inode_read(mount, ino, &prepared_inode);
+    err = rinfs_inode_read_internal(mount, ino, &prepared_inode);
     if (err != RINFS_OK) return err;
     generation = prepared_inode.i_generation;
     content_version = rinfs_mount_has_content_versions(mount)
@@ -14480,7 +15596,7 @@ static int rinfs_lookup_unscoped(RinFS_Mount* mount, uint64_t dir_ino,
 
     if (name[0] == '.' && name[1] == '\0') {
         RinFS_Inode self;
-        int self_err = rinfs_inode_read(mount, dir_ino, &self);
+        int self_err = rinfs_inode_read_internal(mount, dir_ino, &self);
         if (self_err != RINFS_OK) return self_err;
         if ((self.i_mode >> 12) != RINFS_FT_DIR) return RINFS_ERR_NOTDIR;
         *ino = dir_ino;
@@ -14488,7 +15604,7 @@ static int rinfs_lookup_unscoped(RinFS_Mount* mount, uint64_t dir_ino,
     }
     
     RinFS_Inode dir_inode;
-    int err = rinfs_inode_read(mount, dir_ino, &dir_inode);
+    int err = rinfs_inode_read_internal(mount, dir_ino, &dir_inode);
     if (err != RINFS_OK) return err;
     
     if ((dir_inode.i_mode >> 12) != RINFS_FT_DIR) return RINFS_ERR_NOTDIR;
@@ -14573,7 +15689,7 @@ static int rinfs_lookup_unscoped(RinFS_Mount* mount, uint64_t dir_ino,
             return err != RINFS_OK ? err : RINFS_ERR_NOENT;
         }
         
-        err = rinfs_block_read(mount, phys_block, block);
+        err = rinfs_block_read_internal(mount, phys_block, block);
         if (err != RINFS_OK) {
             rinfs_free(block);
             return err;
@@ -14660,6 +15776,8 @@ static int rinfs_lookup_cached_unscoped(RinFS_Mount* mount,
 }
 
 /* Forward declaration: reads a symlink's target (defined later in this file) */
+static int rinfs_readlink_unscoped(RinFS_Mount* mount, uint64_t ino,
+                                   char* buf, uint32_t size);
 int rinfs_readlink(RinFS_Mount* mount, uint64_t ino, char* buf, uint32_t size);
 
 /* Path lookup core. lstat-style callers may keep the final symbolic link
@@ -14684,7 +15802,7 @@ static int rinfs_path_lookup_internal(
     while (*path == '/') path++;
     if (*path == '\0') {
         if (inode != NULL) {
-            int result = rinfs_inode_read(mount, RINFS_INODE_ROOT, inode);
+            int result = rinfs_inode_read_internal(mount, RINFS_INODE_ROOT, inode);
             if (result != RINFS_OK) return result;
         }
         *ino = RINFS_INODE_ROOT;
@@ -14723,10 +15841,10 @@ static int rinfs_path_lookup_internal(
             if (current_ino != RINFS_INODE_ROOT) {
                 uint64_t parent_ino = 0u;
                 RinFS_Inode parent_inode;
-                int result = rinfs_lookup(mount, current_ino, "..",
+                int result = rinfs_lookup_unscoped(mount, current_ino, "..",
                                           &parent_ino);
                 if (result != RINFS_OK) return result;
-                result = rinfs_inode_read(mount, parent_ino, &parent_inode);
+                result = rinfs_inode_read_internal(mount, parent_ino, &parent_inode);
                 if (result != RINFS_OK) return result;
                 if ((parent_inode.i_mode >> 12) != RINFS_FT_DIR)
                     return RINFS_ERR_NOTDIR;
@@ -14741,10 +15859,10 @@ static int rinfs_path_lookup_internal(
         }
 
         uint64_t next_ino = 0u;
-        int result = rinfs_lookup(mount, current_ino, component, &next_ino);
+        int result = rinfs_lookup_unscoped(mount, current_ino, component, &next_ino);
         if (result != RINFS_OK) return result;
         RinFS_Inode next_inode;
-        result = rinfs_inode_read(mount, next_ino, &next_inode);
+        result = rinfs_inode_read_internal(mount, next_ino, &next_inode);
         if (result != RINFS_OK) return result;
 
         if ((next_inode.i_mode >> 12) == RINFS_FT_LNK) {
@@ -14756,7 +15874,7 @@ static int rinfs_path_lookup_internal(
             if (++symlink_count > 40) return RINFS_ERR_LOOP;
             char target[RINFS_SYMLINK_MAX];
             rinfs_memset(target, 0, sizeof(target));
-            int target_length = rinfs_readlink(
+            int target_length = rinfs_readlink_unscoped(
                 mount, next_ino, target, sizeof(target));
             if (target_length <= 0)
                 return target_length < 0 ? target_length : RINFS_ERR_INVAL;
@@ -14813,7 +15931,7 @@ static int rinfs_path_lookup_internal(
     if (inode != NULL || require_directory) {
         RinFS_Inode resolved_inode;
         RinFS_Inode* resolved_out = inode != NULL ? inode : &resolved_inode;
-        int result = rinfs_inode_read(mount, current_ino, resolved_out);
+        int result = rinfs_inode_read_internal(mount, current_ino, resolved_out);
         if (result != RINFS_OK) return result;
         if (require_directory &&
             (resolved_out->i_mode >> 12) != RINFS_FT_DIR)
@@ -15191,7 +16309,7 @@ static int rinfs_scan_bitmap(RinFS_Mount* mount, uint64_t bitmap_start,
         int err;
 
         if (valid_bits > bits_per_page) valid_bits = bits_per_page;
-        err = rinfs_block_read(mount, bitmap_start + page_index, page);
+        err = rinfs_block_read_internal(mount, bitmap_start + page_index, page);
         if (err != RINFS_OK) {
             rinfs_free(page);
             return err;
@@ -15500,7 +16618,7 @@ static int rinfs_check_indirect_tree(RinFS_FullCheckContext* context,
 
     pointers = (uint64_t*)rinfs_malloc(context->mount->sb.s_block_size);
     if (!pointers) return RINFS_ERR_NOMEM;
-    int err = rinfs_block_read(context->mount, tree_block, pointers);
+    int err = rinfs_block_read_internal(context->mount, tree_block, pointers);
     if (err != RINFS_OK) {
         rinfs_free(pointers);
         return err;
@@ -15727,7 +16845,7 @@ static int rinfs_check_directory_tree(RinFS_FullCheckContext* context) {
         uint64_t dir_ino = context->directory_queue[context->queue_head];
         uint64_t expected_parent = context->directory_parents[context->queue_head++];
         RinFS_Inode dir_inode;
-        int err = rinfs_inode_read(mount, dir_ino, &dir_inode);
+        int err = rinfs_inode_read_internal(mount, dir_ino, &dir_inode);
         if (err != RINFS_OK) return err;
         if ((dir_inode.i_mode >> 12) != RINFS_FT_DIR ||
             dir_inode.i_size == 0 ||
@@ -15769,7 +16887,7 @@ static int rinfs_check_directory_tree(RinFS_FullCheckContext* context) {
                 context->report->invalid_directory_entries++;
                 continue;
             }
-            err = rinfs_block_read(mount, phys_block, context->block_buffer);
+            err = rinfs_block_read_internal(mount, phys_block, context->block_buffer);
             if (err != RINFS_OK) return err;
 
             uint32_t offset = 0;
@@ -15793,7 +16911,7 @@ static int rinfs_check_directory_tree(RinFS_FullCheckContext* context) {
                         context->report->invalid_directory_entries++;
                     } else {
                         RinFS_Inode target;
-                        err = rinfs_inode_read(mount, entry->d_inode, &target);
+                        err = rinfs_inode_read_internal(mount, entry->d_inode, &target);
                         if (err != RINFS_OK) return err;
                         uint8_t target_type = (uint8_t)(target.i_mode >> 12);
                         if (!rinfs_check_inode_type(target.i_mode)) {
@@ -15866,7 +16984,7 @@ static int rinfs_check_load_inode_bitmap(RinFS_FullCheckContext* context) {
     if (mount->sb.s_inode_count % bits_per_page != 0) pages++;
 
     for (uint64_t page = 0; page < pages; page++) {
-        int err = rinfs_block_read(mount, mount->sb.s_inode_bitmap + page,
+        int err = rinfs_block_read_internal(mount, mount->sb.s_inode_bitmap + page,
                                    context->block_buffer);
         if (err != RINFS_OK) return err;
         uint64_t first_bit = page * bits_per_page;
@@ -15887,7 +17005,7 @@ static int rinfs_check_block_bitmap(RinFS_FullCheckContext* context) {
     if (mount->sb.s_block_count % bits_per_page != 0) pages++;
 
     for (uint64_t page = 0; page < pages; page++) {
-        int err = rinfs_block_read(mount, mount->sb.s_block_bitmap + page,
+        int err = rinfs_block_read_internal(mount, mount->sb.s_block_bitmap + page,
                                    context->block_buffer);
         if (err != RINFS_OK) return err;
         uint64_t first = page * bits_per_page;
@@ -15930,7 +17048,7 @@ static int rinfs_repair_inode_metadata(RinFS_FullCheckContext* context) {
             ino == RINFS_INODE_BADBLK) {
             continue;
         }
-        err = rinfs_inode_read(mount, ino, &inode);
+        err = rinfs_inode_read_internal(mount, ino, &inode);
         if (err != RINFS_OK) return err;
         if (inode.i_blocks != context->expected_inode_blocks[ino - 1]) {
             inode.i_blocks = context->expected_inode_blocks[ino - 1];
@@ -15946,7 +17064,7 @@ static int rinfs_repair_inode_metadata(RinFS_FullCheckContext* context) {
                 RINFS_FULL_ISSUE_LINK_COUNT;
         }
         if (changed) {
-            err = rinfs_inode_write(mount, ino, &inode);
+            err = rinfs_inode_write_internal(mount, ino, &inode);
             if (err != RINFS_OK) return err;
             changed_any = 1;
         }
@@ -15965,7 +17083,7 @@ static int rinfs_repair_block_bitmap(RinFS_FullCheckContext* context) {
         uint64_t first = page * bits_per_page;
         uint64_t valid_bits = mount->sb.s_block_count - first;
         int page_changed = 0;
-        int err = rinfs_block_read(mount, mount->sb.s_block_bitmap + page,
+        int err = rinfs_block_read_internal(mount, mount->sb.s_block_bitmap + page,
                                    context->block_buffer);
         if (err != RINFS_OK) return err;
         if (valid_bits > bits_per_page) valid_bits = bits_per_page;
@@ -16020,7 +17138,7 @@ static int rinfs_quarantine_duplicate_directory_names(
             ino == RINFS_INODE_BADBLK || ino == RINFS_INODE_JOURNAL) {
             continue;
         }
-        err = rinfs_inode_read(mount, ino, &inode);
+        err = rinfs_inode_read_internal(mount, ino, &inode);
         if (err != RINFS_OK) return err;
         if ((inode.i_mode >> 12) != RINFS_FT_DIR) continue;
         err = rinfs_check_unique_directory_names(
@@ -16167,7 +17285,7 @@ static int rinfs_shared_root_inspect_references(
     path[ancestor_count++] = tree_block;
     pointers = (uint64_t*)rinfs_malloc(mount->sb.s_block_size);
     if (!pointers) return RINFS_ERR_NOMEM;
-    err = rinfs_block_read(mount, tree_block, pointers);
+    err = rinfs_block_read_internal(mount, tree_block, pointers);
     if (err != RINFS_OK) {
         rinfs_free(pointers);
         return err;
@@ -16219,7 +17337,7 @@ static int rinfs_shared_root_measure_tree(
     path[ancestor_count++] = tree_block;
     pointers = (uint64_t*)rinfs_malloc(mount->sb.s_block_size);
     if (!pointers) return RINFS_ERR_NOMEM;
-    err = rinfs_block_read(mount, tree_block, pointers);
+    err = rinfs_block_read_internal(mount, tree_block, pointers);
     if (err != RINFS_OK) {
         rinfs_free(pointers);
         return err;
@@ -16287,7 +17405,7 @@ static int rinfs_preflight_shared_indirect_roots(
             ino == RINFS_INODE_BADBLK) {
             continue;
         }
-        err = rinfs_inode_read(mount, ino, &inode);
+        err = rinfs_inode_read_internal(mount, ino, &inode);
         if (err != RINFS_OK) return err;
         type = (uint8_t)(inode.i_mode >> 12);
         ordinary_regular_file = type == RINFS_FT_REG &&
@@ -16381,7 +17499,7 @@ static int rinfs_clone_indirect_metadata_tree(
     *replacement = 0;
     pointers = (uint64_t*)rinfs_malloc(mount->sb.s_block_size);
     if (!pointers) return RINFS_ERR_NOMEM;
-    err = rinfs_block_read(mount, source, pointers);
+    err = rinfs_block_read_internal(mount, source, pointers);
     if (err != RINFS_OK) {
         rinfs_free(pointers);
         return err;
@@ -16401,7 +17519,7 @@ static int rinfs_clone_indirect_metadata_tree(
             pointers[index] = child_replacement;
         }
     }
-    err = rinfs_block_alloc(mount, &new_block);
+    err = rinfs_block_alloc_internal(mount, &new_block);
     if (err == RINFS_OK) err = rinfs_block_write_unprepared(mount, new_block, pointers);
     if (err == RINFS_OK) err = disk_flush(mount);
     rinfs_free(pointers);
@@ -16430,7 +17548,7 @@ static int rinfs_clone_shared_indirect_roots(
             ino == RINFS_INODE_BADBLK || ino == RINFS_INODE_JOURNAL) {
             continue;
         }
-        err = rinfs_inode_read(context->mount, ino, &inode);
+        err = rinfs_inode_read_internal(context->mount, ino, &inode);
         if (err != RINFS_OK) return err;
         if ((inode.i_mode >> 12) != RINFS_FT_REG) continue;
         roots[0] = inode.i_indirect1;
@@ -16463,7 +17581,7 @@ static int rinfs_clone_shared_indirect_roots(
             } else {
                 inode.i_indirect3 = replacement;
             }
-            err = rinfs_inode_write(context->mount, ino, &inode);
+            err = rinfs_inode_write_internal(context->mount, ino, &inode);
             if (err == RINFS_OK) err = disk_flush(context->mount);
             if (err != RINFS_OK) return err;
             if (UINT64_MAX -
@@ -16552,7 +17670,7 @@ static int rinfs_inspect_ambiguous_indirect_root(
     path[ancestor_count++] = tree_block;
     pointers = (uint64_t*)rinfs_malloc(mount->sb.s_block_size);
     if (!pointers) return RINFS_ERR_NOMEM;
-    err = rinfs_block_read(mount, tree_block, pointers);
+    err = rinfs_block_read_internal(mount, tree_block, pointers);
     if (err != RINFS_OK) {
         rinfs_free(pointers);
         return err;
@@ -16638,7 +17756,7 @@ static int rinfs_preflight_ambiguous_indirect_rebuild(
             ino == RINFS_INODE_BADBLK) {
             continue;
         }
-        err = rinfs_inode_read(mount, ino, &inode);
+        err = rinfs_inode_read_internal(mount, ino, &inode);
         if (err != RINFS_OK) return err;
         type = (uint8_t)(inode.i_mode >> 12);
         if (type == RINFS_FT_LNK && inode.i_blocks == 0) continue;
@@ -16744,8 +17862,8 @@ static int rinfs_clone_ambiguous_data_block(
         return RINFS_ERR_CORRUPT;
     }
     *replacement = 0;
-    err = rinfs_block_read(mount, source, context->block_buffer);
-    if (err == RINFS_OK) err = rinfs_block_alloc(mount, &new_block);
+    err = rinfs_block_read_internal(mount, source, context->block_buffer);
+    if (err == RINFS_OK) err = rinfs_block_alloc_internal(mount, &new_block);
     if (err == RINFS_OK) {
         err = rinfs_block_write_unprepared(mount, new_block, context->block_buffer);
     }
@@ -16786,7 +17904,7 @@ static int rinfs_rebuild_ambiguous_indirect_tree(
     path[ancestor_count++] = source;
     pointers = (uint64_t*)rinfs_malloc(mount->sb.s_block_size);
     if (!pointers) return RINFS_ERR_NOMEM;
-    err = rinfs_block_read(mount, source, pointers);
+    err = rinfs_block_read_internal(mount, source, pointers);
     if (err != RINFS_OK) {
         rinfs_free(pointers);
         return err;
@@ -16816,7 +17934,7 @@ static int rinfs_rebuild_ambiguous_indirect_tree(
             pointers[index] = child_replacement;
         }
     }
-    if (err == RINFS_OK) err = rinfs_block_alloc(mount, &new_block);
+    if (err == RINFS_OK) err = rinfs_block_alloc_internal(mount, &new_block);
     if (err == RINFS_OK) err = rinfs_block_write_unprepared(mount, new_block, pointers);
     if (err == RINFS_OK) err = disk_flush(mount);
     rinfs_free(pointers);
@@ -16848,7 +17966,7 @@ static int rinfs_rebuild_ambiguous_indirect_roots(
             ino == RINFS_INODE_BADBLK || ino == RINFS_INODE_JOURNAL) {
             continue;
         }
-        err = rinfs_inode_read(context->mount, ino, &inode);
+        err = rinfs_inode_read_internal(context->mount, ino, &inode);
         if (err != RINFS_OK) return err;
         if ((inode.i_mode >> 12) != RINFS_FT_REG) continue;
         for (uint32_t index = 0; index < RINFS_DIRECT_BLOCKS; index++) {
@@ -16889,7 +18007,7 @@ static int rinfs_rebuild_ambiguous_indirect_roots(
             inode_changed = 1;
         }
         if (inode_changed) {
-            err = rinfs_inode_write(context->mount, ino, &inode);
+            err = rinfs_inode_write_internal(context->mount, ino, &inode);
             if (err == RINFS_OK) err = disk_flush(context->mount);
             if (err != RINFS_OK) return err;
         }
@@ -16943,7 +18061,7 @@ static int rinfs_duplicate_inspect_indirect(
     rinfs_check_set_bit(visited, tree_block);
     pointers = (uint64_t*)rinfs_malloc(mount->sb.s_block_size);
     if (!pointers) return RINFS_ERR_NOMEM;
-    err = rinfs_block_read(mount, tree_block, pointers);
+    err = rinfs_block_read_internal(mount, tree_block, pointers);
     if (err != RINFS_OK) {
         rinfs_free(pointers);
         return err;
@@ -17001,7 +18119,7 @@ static int rinfs_preflight_data_duplicate_repair(
             ino == RINFS_INODE_BADBLK) {
             continue;
         }
-        err = rinfs_inode_read(mount, ino, &inode);
+        err = rinfs_inode_read_internal(mount, ino, &inode);
         if (err != RINFS_OK) break;
         type = (uint8_t)(inode.i_mode >> 12);
         if (type == RINFS_FT_LNK && inode.i_blocks == 0) continue;
@@ -17054,9 +18172,9 @@ static int rinfs_clone_duplicate_data_block(
     RinFS_FullCheckContext* context, uint64_t source,
     uint64_t* replacement) {
     RinFS_Mount* mount = context->mount;
-    int err = rinfs_block_read(mount, source, context->block_buffer);
+    int err = rinfs_block_read_internal(mount, source, context->block_buffer);
     if (err != RINFS_OK) return err;
-    err = rinfs_block_alloc(mount, replacement);
+    err = rinfs_block_alloc_internal(mount, replacement);
     if (err != RINFS_OK) return err;
     err = rinfs_block_write_unprepared(mount, *replacement, context->block_buffer);
     if (err == RINFS_OK) err = disk_flush(mount);
@@ -17073,7 +18191,7 @@ static int rinfs_clone_duplicate_indirect_data(
     if (depth == 0 || depth > 3) return RINFS_ERR_CORRUPT;
     pointers = (uint64_t*)rinfs_malloc(mount->sb.s_block_size);
     if (!pointers) return RINFS_ERR_NOMEM;
-    err = rinfs_block_read(mount, tree_block, pointers);
+    err = rinfs_block_read_internal(mount, tree_block, pointers);
     if (err != RINFS_OK) {
         rinfs_free(pointers);
         return err;
@@ -17131,7 +18249,7 @@ static int rinfs_clone_duplicate_data_blocks(
                 ino == RINFS_INODE_BADBLK || ino == RINFS_INODE_JOURNAL) {
                 continue;
             }
-            err = rinfs_inode_read(mount, ino, &inode);
+            err = rinfs_inode_read_internal(mount, ino, &inode);
             if (err != RINFS_OK) return err;
             type = (uint8_t)(inode.i_mode >> 12);
             if (type != RINFS_FT_REG) continue;
@@ -17148,7 +18266,7 @@ static int rinfs_clone_duplicate_data_blocks(
                     context, source, &replacement);
                 if (err != RINFS_OK) return err;
                 inode.i_block[index] = replacement;
-                err = rinfs_inode_write(mount, ino, &inode);
+                err = rinfs_inode_write_internal(mount, ino, &inode);
                 if (err == RINFS_OK) err = disk_flush(mount);
                 if (err != RINFS_OK) return err;
                 context->report->cloned_duplicate_blocks++;
@@ -17200,7 +18318,7 @@ static int rinfs_recovery_directory(RinFS_FullCheckContext* context,
         int err = rinfs_lookup(context->mount, current, components[index],
                                &child);
         if (err != RINFS_OK) return err;
-        err = rinfs_inode_read(context->mount, child, &inode);
+        err = rinfs_inode_read_internal(context->mount, child, &inode);
         if (err != RINFS_OK) return err;
         if ((inode.i_mode >> 12) != RINFS_FT_DIR ||
             !rinfs_check_inode_allocated(context, child) ||
@@ -17223,7 +18341,7 @@ static int rinfs_recovery_available_slots(RinFS_FullCheckContext* context,
      * overcommits directory slack when policies are combined. */
     uint16_t required = rinfs_dirent_record_size(24);
     uint64_t slots = 0;
-    int err = rinfs_inode_read(mount, recovery_ino, &inode);
+    int err = rinfs_inode_read_internal(mount, recovery_ino, &inode);
     if (err != RINFS_OK) return err;
 
     for (uint64_t file_block = 0;
@@ -17233,7 +18351,7 @@ static int rinfs_recovery_available_slots(RinFS_FullCheckContext* context,
         if (err != RINFS_OK || physical == 0) {
             return err == RINFS_OK ? RINFS_ERR_CORRUPT : err;
         }
-        err = rinfs_block_read(mount, physical, context->block_buffer);
+        err = rinfs_block_read_internal(mount, physical, context->block_buffer);
         if (err != RINFS_OK) return err;
         for (uint32_t offset = 0; offset < mount->sb.s_block_size;) {
             RinFS_DirEntry* entry =
@@ -17271,7 +18389,7 @@ static int rinfs_scan_orphan_directory(RinFS_FullCheckContext* context,
     RinFS_Inode inode;
     int saw_dot = 0;
     int saw_dotdot = 0;
-    int err = rinfs_inode_read(mount, dir_ino, &inode);
+    int err = rinfs_inode_read_internal(mount, dir_ino, &inode);
     if (err != RINFS_OK) return err;
     if ((inode.i_mode >> 12) != RINFS_FT_DIR || inode.i_size == 0 ||
         inode.i_size % mount->sb.s_block_size != 0) {
@@ -17285,7 +18403,7 @@ static int rinfs_scan_orphan_directory(RinFS_FullCheckContext* context,
         if (err != RINFS_OK || physical == 0) {
             return err == RINFS_OK ? RINFS_ERR_CORRUPT : err;
         }
-        err = rinfs_block_read(mount, physical, context->block_buffer);
+        err = rinfs_block_read_internal(mount, physical, context->block_buffer);
         if (err != RINFS_OK) return err;
 
         for (uint32_t offset = 0; offset < mount->sb.s_block_size;) {
@@ -17307,7 +18425,7 @@ static int rinfs_scan_orphan_directory(RinFS_FullCheckContext* context,
                     entry->d_inode == RINFS_INODE_JOURNAL) {
                     return RINFS_ERR_CORRUPT;
                 }
-                err = rinfs_inode_read(mount, entry->d_inode, &target);
+                err = rinfs_inode_read_internal(mount, entry->d_inode, &target);
                 if (err != RINFS_OK) return err;
                 target_type = (uint8_t)(target.i_mode >> 12);
                 if (!rinfs_check_inode_type(target.i_mode) ||
@@ -17391,7 +18509,7 @@ static int rinfs_preflight_orphan_reconnect(
             rinfs_check_bit(context->reachable_inodes, ino - 1)) {
             continue;
         }
-        err = rinfs_inode_read(mount, ino, &inode);
+        err = rinfs_inode_read_internal(mount, ino, &inode);
         if (err != RINFS_OK) return err;
         type = (uint8_t)(inode.i_mode >> 12);
         if (type == RINFS_FT_DIR) {
@@ -17420,7 +18538,7 @@ static int rinfs_preflight_orphan_reconnect(
             rinfs_check_bit(context->reachable_inodes, ino - 1)) {
             continue;
         }
-        err = rinfs_inode_read(mount, ino, &inode);
+        err = rinfs_inode_read_internal(mount, ino, &inode);
         if (err != RINFS_OK) return err;
         if ((inode.i_mode >> 12) != RINFS_FT_DIR) continue;
         err = rinfs_scan_orphan_directory(
@@ -17444,7 +18562,7 @@ static int rinfs_preflight_orphan_reconnect(
                 !rinfs_check_bit(context->reachable_inodes, dotdot - 1)) {
                 return RINFS_ERR_CORRUPT;
             }
-            err = rinfs_inode_read(mount, dotdot, &parent_inode);
+            err = rinfs_inode_read_internal(mount, dotdot, &parent_inode);
             if (err != RINFS_OK) return err;
             if ((parent_inode.i_mode >> 12) != RINFS_FT_DIR) {
                 return RINFS_ERR_CORRUPT;
@@ -17498,7 +18616,7 @@ static int rinfs_preflight_orphan_reconnect(
             rinfs_check_bit(context->reachable_inodes, ino - 1)) {
             continue;
         }
-        err = rinfs_inode_read(mount, ino, &inode);
+        err = rinfs_inode_read_internal(mount, ino, &inode);
         if (err != RINFS_OK) return err;
         type = (uint8_t)(inode.i_mode >> 12);
         if (rinfs_special_inode_type(type) &&
@@ -17558,7 +18676,7 @@ static int rinfs_reconnect_orphans(RinFS_FullCheckContext* context,
             RINFS_ORPHAN_PARENT_NONE) {
             continue;
         }
-        err = rinfs_inode_read(mount, ino, &inode);
+        err = rinfs_inode_read_internal(mount, ino, &inode);
         if (err != RINFS_OK) return err;
         if (context->expected_inode_blocks[ino - 1] != recovery_ino) {
             err = rinfs_dir_update_dotdot(mount, ino, recovery_ino);
@@ -17586,7 +18704,7 @@ static int rinfs_reconnect_orphans(RinFS_FullCheckContext* context,
             rinfs_check_bit(context->reachable_inodes, ino - 1)) {
             continue;
         }
-        err = rinfs_inode_read(mount, ino, &inode);
+        err = rinfs_inode_read_internal(mount, ino, &inode);
         if (err != RINFS_OK) return err;
         type = (uint8_t)(inode.i_mode >> 12);
         if (type == RINFS_FT_DIR ||
@@ -17624,7 +18742,7 @@ static int rinfs_quarantine_standalone_specials(
             rinfs_check_bit(context->reachable_inodes, ino - 1)) {
             continue;
         }
-        err = rinfs_inode_read(mount, ino, &inode);
+        err = rinfs_inode_read_internal(mount, ino, &inode);
         if (err != RINFS_OK) return err;
         type = (uint8_t)(inode.i_mode >> 12);
         if (!rinfs_special_inode_type(type)) continue;
@@ -17641,7 +18759,7 @@ static int rinfs_quarantine_standalone_specials(
             RINFS_IFLG_IMMUT | RINFS_IFLG_NODUMP |
             RINFS_IFLG_QUARANTINED_SPECIAL |
             ((uint16_t)type << RINFS_IFLG_QUARANTINED_TYPE_SHIFT));
-        err = rinfs_inode_write(mount, ino, &inode);
+        err = rinfs_inode_write_internal(mount, ino, &inode);
         if (err != RINFS_OK) return err;
         converted++;
     }
@@ -17727,7 +18845,7 @@ static int rinfs_check_full_internal(RinFS_Mount* mount, uint32_t repair_flags,
         local_report.allocated_inodes++;
         if (ino == RINFS_INODE_BADBLK) continue;
         RinFS_Inode inode;
-        err = rinfs_inode_read(mount, ino, &inode);
+        err = rinfs_inode_read_internal(mount, ino, &inode);
         if (err != RINFS_OK) goto out;
         err = rinfs_check_inode_blocks(&context, ino, &inode);
         if (err != RINFS_OK) goto out;
@@ -17755,7 +18873,7 @@ static int rinfs_check_full_internal(RinFS_Mount* mount, uint32_t repair_flags,
             ino == RINFS_INODE_BADBLK || ino == RINFS_INODE_JOURNAL) {
             continue;
         }
-        err = rinfs_inode_read(mount, ino, &inode);
+        err = rinfs_inode_read_internal(mount, ino, &inode);
         if (err != RINFS_OK) goto out;
         if ((inode.i_mode >> 12) != RINFS_FT_DIR) continue;
         name_err = rinfs_check_unique_directory_names(
@@ -17786,14 +18904,14 @@ static int rinfs_check_full_internal(RinFS_Mount* mount, uint32_t repair_flags,
             RinFS_Inode inode;
             local_report.issues |= RINFS_FULL_ISSUE_UNREACHABLE_INODE;
             local_report.unreachable_inodes++;
-            err = rinfs_inode_read(mount, ino, &inode);
+            err = rinfs_inode_read_internal(mount, ino, &inode);
             if (err != RINFS_OK) goto out;
             if (rinfs_special_inode_type((uint8_t)(inode.i_mode >> 12))) {
                 local_report.unreachable_special_inodes++;
             }
         }
         RinFS_Inode inode;
-        err = rinfs_inode_read(mount, ino, &inode);
+        err = rinfs_inode_read_internal(mount, ino, &inode);
         if (err != RINFS_OK) goto out;
         if (inode.i_links != context.observed_links[ino - 1]) {
             local_report.issues |= RINFS_FULL_ISSUE_LINK_COUNT;
@@ -18101,7 +19219,7 @@ static int rinfs_resize_bitmap_get(RinFS_Mount* mount, uint64_t block,
     local = block % bits_per_page;
     page = (uint8_t*)rinfs_malloc(mount->sb.s_block_size);
     if (!page) return RINFS_ERR_NOMEM;
-    err = rinfs_block_read(mount, mount->sb.s_block_bitmap + page_index,
+    err = rinfs_block_read_internal(mount, mount->sb.s_block_bitmap + page_index,
                            page);
     if (err == RINFS_OK)
         *allocated = (page[local / 8u] & (1u << (local % 8u))) != 0;
@@ -18124,7 +19242,7 @@ static int rinfs_resize_bitmap_set(RinFS_Mount* mount, uint64_t block,
     mask = (uint8_t)(1u << (local % 8u));
     page = (uint8_t*)rinfs_malloc(mount->sb.s_block_size);
     if (!page) return RINFS_ERR_NOMEM;
-    err = rinfs_block_read(mount, mount->sb.s_block_bitmap + page_index,
+    err = rinfs_block_read_internal(mount, mount->sb.s_block_bitmap + page_index,
                            page);
     if (err == RINFS_OK) {
         if (allocated) page[local / 8u] |= mask;
@@ -18158,7 +19276,7 @@ static int rinfs_resize_find_free_below(RinFS_Mount* mount,
         int read_err;
         if (begin < first) begin = first;
         if (end > target) end = target;
-        read_err = rinfs_block_read(
+        read_err = rinfs_block_read_internal(
             mount, mount->sb.s_block_bitmap + page_index, page);
         if (read_err != RINFS_OK) {
             err = read_err;
@@ -18193,12 +19311,12 @@ static int rinfs_resize_reference_get(RinFS_Mount* mount,
         }
         pointers = (uint64_t*)rinfs_malloc(mount->sb.s_block_size);
         if (!pointers) return RINFS_ERR_NOMEM;
-        err = rinfs_block_read(mount, record->parent_block, pointers);
+        err = rinfs_block_read_internal(mount, record->parent_block, pointers);
         if (err == RINFS_OK) *block = pointers[record->reference_index];
         rinfs_free(pointers);
         return err;
     }
-    err = rinfs_inode_read(mount, record->owner_inode, &inode);
+    err = rinfs_inode_read_internal(mount, record->owner_inode, &inode);
     if (err != RINFS_OK) return err;
     switch (record->reference_kind) {
         case RINFS_RESIZE_REF_INODE_DIRECT:
@@ -18234,14 +19352,14 @@ static int rinfs_resize_reference_set(RinFS_Mount* mount,
     if (record->reference_kind == RINFS_RESIZE_REF_INDIRECT_ENTRY) {
         pointers = (uint64_t*)rinfs_malloc(mount->sb.s_block_size);
         if (!pointers) return RINFS_ERR_NOMEM;
-        err = rinfs_block_read(mount, record->parent_block, pointers);
+        err = rinfs_block_read_internal(mount, record->parent_block, pointers);
         if (err == RINFS_OK) {
             pointers[record->reference_index] = block;
             err = rinfs_block_write_unprepared(mount, record->parent_block, pointers);
         }
         rinfs_free(pointers);
     } else {
-        err = rinfs_inode_read(mount, record->owner_inode, &inode);
+        err = rinfs_inode_read_internal(mount, record->owner_inode, &inode);
         if (err != RINFS_OK) return err;
         switch (record->reference_kind) {
             case RINFS_RESIZE_REF_INODE_DIRECT:
@@ -18262,7 +19380,7 @@ static int rinfs_resize_reference_set(RinFS_Mount* mount,
             default:
                 return RINFS_ERR_CORRUPT;
         }
-        err = rinfs_inode_write(mount, record->owner_inode, &inode);
+        err = rinfs_inode_write_internal(mount, record->owner_inode, &inode);
     }
     if (err == RINFS_OK) err = disk_flush(mount);
     return err;
@@ -18299,7 +19417,7 @@ static int rinfs_resize_recover_move(RinFS_Mount* mount,
         if (reference == record->source_block) {
             buffer = (uint8_t*)rinfs_malloc(mount->sb.s_block_size);
             if (!buffer) return RINFS_ERR_NOMEM;
-            err = rinfs_block_read(mount, record->source_block, buffer);
+            err = rinfs_block_read_internal(mount, record->source_block, buffer);
             if (err == RINFS_OK)
                 err = rinfs_block_write_unprepared(mount, record->destination_block,
                                         buffer);
@@ -18434,7 +19552,7 @@ static int rinfs_resize_rewrite_bitmap(RinFS_Mount* mount,
     if (!page) return RINFS_ERR_NOMEM;
     for (uint64_t page_index = 0u; page_index < pages; ++page_index) {
         uint64_t page_start = page_index * bits_per_page;
-        err = rinfs_block_read(mount,
+        err = rinfs_block_read_internal(mount,
                                mount->sb.s_block_bitmap + page_index, page);
         if (err != RINFS_OK) break;
         for (uint64_t local = 0u; local < bits_per_page; ++local) {
@@ -18681,7 +19799,7 @@ static int rinfs_orphan_intent_recover(RinFS_Mount* mount) {
         int err = rinfs_inode_bitmap_test(mount, ino, &allocated);
         if (err != RINFS_OK) return err;
         if (!allocated) continue;
-        err = rinfs_inode_read(mount, ino, &inode);
+        err = rinfs_inode_read_internal(mount, ino, &inode);
         if (err != RINFS_OK) return err;
         if ((inode.i_mode >> 12u) == 0u &&
             (rinfs_inode_is_cleared(&inode) ||
@@ -18697,7 +19815,7 @@ static int rinfs_orphan_intent_recover(RinFS_Mount* mount) {
              * inode initialization, or between tombstone write and bitmap
              * clear.  Both states are safely idempotent to free; the burned
              * lifetime generation is retained by inode_free_under_lease(). */
-            err = rinfs_inode_free(mount, ino);
+            err = rinfs_inode_free_internal(mount, ino);
             if (err != RINFS_OK) return err;
             continue;
         }
@@ -18754,7 +19872,7 @@ static int rinfs_directory_link_counts_recover(RinFS_Mount* mount) {
         int err = rinfs_inode_bitmap_test(mount, ino, &allocated);
         if (err != RINFS_OK) return err;
         if (!allocated) continue;
-        err = rinfs_inode_read(mount, ino, &inode);
+        err = rinfs_inode_read_internal(mount, ino, &inode);
         if (err != RINFS_OK) return err;
         if ((inode.i_mode >> 12u) != RINFS_FT_DIR ||
             (inode.i_links == 0u && ino != RINFS_INODE_ROOT))
@@ -19301,39 +20419,32 @@ static int rinfs_mount_sized_io_unleased(
         if (scheduled_check && !mount->readonly) mount->sb.s_mount_count = 0;
     }
 
-    /* Resolve a durable rename intent before exposing the namespace. Rescue
-     * mode is the sole exception: it never writes and deliberately exposes
-     * the last on-disk view so files can be copied out for offline repair. */
-    int recovery_err = rinfs_journal_recover_mount_startup(mount);
+    /* Recovery can reclaim zero-link inodes while another mount alias still
+     * has an open handle. Serialize startup journal/orphan replay with those
+     * handles' publication and retirement on this volume. */
+    RinFS_VolumeOperationScope startup_volume_operation = {0};
+    int recovery_err = rinfs_volume_operation_scope_begin(
+        mount, &startup_volume_operation);
+    if (recovery_err == RINFS_OK)
+        recovery_err = rinfs_journal_recover_mount_startup(mount);
+    if (recovery_err == RINFS_OK &&
+        (flags & RINFS_MNT_RESCUE) == 0u) {
+        recovery_err = rinfs_orphan_intent_recover(mount);
+        if (recovery_err == RINFS_OK &&
+            (!was_clean || scheduled_check ||
+             (flags & RINFS_MNT_REPAIR) != 0u)) {
+            recovery_err = rinfs_directory_link_counts_recover(mount);
+        }
+    }
+    recovery_err = (int)rinfs_volume_operation_scope_finish_mutation(
+        &startup_volume_operation, recovery_err);
     if (recovery_err != RINFS_OK) {
-        rinfs_debug("[RinFS] Startup journal recovery failed\n");
+        rinfs_debug("[RinFS] Startup filesystem recovery failed\n");
         if ((flags & RINFS_MNT_RESCUE) != 0 &&
             recovery_err == RINFS_ERR_ROFS) {
             rinfs_debug("[RinFS] Rescue mount leaving rename intent unreplayed\n");
         } else {
             return rinfs_mount_abort_with_cleanup(mount, recovery_err);
-        }
-    }
-
-    if ((flags & RINFS_MNT_RESCUE) == 0) {
-        int orphan_err = rinfs_orphan_intent_recover(mount);
-        if (orphan_err != RINFS_OK) {
-            rinfs_debug("[RinFS] Orphan recovery failed\n");
-            if ((flags & RINFS_MNT_RDONLY) != 0 &&
-                orphan_err == RINFS_ERR_ROFS) {
-                return rinfs_mount_abort_with_cleanup(mount, orphan_err);
-            }
-            return rinfs_mount_abort_with_cleanup(mount, orphan_err);
-        }
-        if (!was_clean || scheduled_check ||
-            (flags & RINFS_MNT_REPAIR) != 0u) {
-            int link_recovery_err =
-                rinfs_directory_link_counts_recover(mount);
-            if (link_recovery_err != RINFS_OK) {
-                rinfs_debug("[RinFS] Directory link recovery failed\n");
-                return rinfs_mount_abort_with_cleanup(
-                    mount, link_recovery_err);
-            }
         }
     }
 
@@ -21343,34 +22454,61 @@ static int rinfs_unmount_core(RinFS_Mount* mount) {
     rinfs_spin_unlock(&g_rinfs_mmap_source_lock);
 
     /* A close or mmap-source release may have deferred an orphan reclaim
-     * after its last open reference disappeared.  Retry those zero-reference
-     * records here so one transient I/O failure cannot strand the mount in a
-     * permanent PENDING state. */
-    for (;;) {
-        uint64_t reclaim_ino = 0u;
-        uint32_t reclaim_generation = 0u;
-        {
-            int content_lock_error = rinfs_shared_content_lock(mount);
-            if (content_lock_error != RINFS_OK)
-                return rinfs_content_unlock_status((content_lock_error), content_unlock_error);
-        }
-        RinFS_ContentLeaseNode* node =
-            (RinFS_ContentLeaseNode*)mount->content_leases;
-        while (node != NULL) {
-            if (node->delete_pending != 0u && node->open_references == 0u &&
-                node->references == 0u && node->readers == 0u &&
-                node->writer == 0u && node->waiting_writers == 0u) {
-                reclaim_ino = node->inode_num;
-                reclaim_generation = node->inode_generation;
-                break;
+     * after its last open reference disappeared. Retry while holding the
+     * volume gate so a new alias open cannot race the final zero-link check. */
+    {
+        RinFS_VolumeOperationScope reclaim_volume_operation = {0};
+        int reclaim_scope_error = rinfs_volume_operation_scope_begin(
+            mount, &reclaim_volume_operation);
+        if (reclaim_scope_error != RINFS_OK)
+            return rinfs_content_unlock_status(
+                reclaim_scope_error, content_unlock_error);
+        for (;;) {
+            uint64_t reclaim_ino = 0u;
+            uint32_t reclaim_generation = 0u;
+            {
+                int content_lock_error = rinfs_shared_content_lock(mount);
+                if (content_lock_error != RINFS_OK) {
+                    reclaim_scope_error = (int)
+                        rinfs_volume_operation_scope_finish_mutation(
+                            &reclaim_volume_operation, content_lock_error);
+                    return rinfs_content_unlock_status(
+                        reclaim_scope_error, content_unlock_error);
+                }
             }
-            node = node->next;
+            RinFS_ContentLeaseNode* node =
+                (RinFS_ContentLeaseNode*)mount->content_leases;
+            while (node != NULL) {
+                if (node->delete_pending != 0u &&
+                    node->open_references == 0u &&
+                    node->references == 0u && node->readers == 0u &&
+                    node->writer == 0u && node->waiting_writers == 0u) {
+                    reclaim_ino = node->inode_num;
+                    reclaim_generation = node->inode_generation;
+                    break;
+                }
+                node = node->next;
+            }
+            rinfs_keep_first_error(
+                &content_unlock_error,
+                rinfs_shared_content_unlock(mount));
+            if (reclaim_ino == 0u) break;
+            reclaim_scope_error = rinfs_reclaim_deferred_inode(
+                mount, reclaim_ino, reclaim_generation);
+            if (reclaim_scope_error != RINFS_OK) {
+                reclaim_scope_error = (int)
+                    rinfs_volume_operation_scope_finish_mutation(
+                        &reclaim_volume_operation, reclaim_scope_error);
+                return rinfs_content_unlock_status(
+                    reclaim_scope_error, content_unlock_error);
+            }
         }
-        rinfs_keep_first_error(&content_unlock_error, rinfs_shared_content_unlock(mount));
-        if (reclaim_ino == 0u) break;
-        int reclaim_err = rinfs_reclaim_deferred_inode(
-            mount, reclaim_ino, reclaim_generation);
-        if (reclaim_err != RINFS_OK) return rinfs_content_unlock_status((reclaim_err), content_unlock_error);
+        reclaim_scope_error = (int)
+            rinfs_volume_operation_scope_finish_mutation(
+                &reclaim_volume_operation, RINFS_OK);
+        if (reclaim_scope_error != RINFS_OK)
+            return rinfs_content_unlock_status(
+                reclaim_scope_error, content_unlock_error);
     }
 
     /* Hold the global owner ledgers before the mount lock so an in-flight
@@ -21604,6 +22742,7 @@ int rinfs_unmount(RinFS_Mount* mount) {
 
 int rinfs_mount_set_device_flags(RinFS_Mount* mount, uint32_t device_flags) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
     uint32_t index;
     const uint32_t supported = RINFS_DEVICE_FLAG_REMOVABLE |
                                RINFS_DEVICE_FLAG_SLOW |
@@ -21613,12 +22752,14 @@ int rinfs_mount_set_device_flags(RinFS_Mount* mount, uint32_t device_flags) {
         return RINFS_ERR_INVAL;
     error = rinfs_mount_operation_scope_begin(mount, &operation);
     if (error != RINFS_OK) return error;
+    error = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (error != RINFS_OK)
+        return rinfs_mount_operation_scope_finish(&operation, error);
 
     if (mount->page_cache) {
         error = rinfs_page_cache_lock(mount->page_cache);
         if (error != RINFS_OK) {
-            int release_error = rinfs_mount_operation_scope_end(&operation);
-            return release_error == RINFS_OK ? error : release_error;
+            goto done;
         }
     }
     mount->device_flags = device_flags;
@@ -21645,6 +22786,9 @@ int rinfs_mount_set_device_flags(RinFS_Mount* mount, uint32_t device_flags) {
             mount->page_cache->readahead_limit_pages = 2u;
         error = rinfs_page_cache_unlock_status(mount->page_cache, RINFS_OK);
     }
+done:
+    error = (int)rinfs_volume_operation_scope_finish(
+        &volume_operation, error);
     {
         int release_error = rinfs_mount_operation_scope_end(&operation);
         return release_error == RINFS_OK ? error : release_error;
@@ -21653,12 +22797,18 @@ int rinfs_mount_set_device_flags(RinFS_Mount* mount, uint32_t device_flags) {
 
 int rinfs_mount_set_epoch(RinFS_Mount* mount, uint64_t mount_epoch) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
     int err;
     if (!mount) return RINFS_ERR_INVAL;
     err = rinfs_mount_operation_scope_begin(mount, &operation);
     if (err != RINFS_OK) return err;
+    err = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (err != RINFS_OK)
+        return rinfs_mount_operation_scope_finish(&operation, err);
     err = rinfs_inode_cache_invalidate(mount, 0u);
     if (err == RINFS_OK) mount->mount_epoch = mount_epoch;
+    err = (int)rinfs_volume_operation_scope_finish(
+        &volume_operation, err);
     {
         int release_error = rinfs_mount_operation_scope_end(&operation);
         return release_error == RINFS_OK ? err : release_error;
@@ -22201,7 +23351,7 @@ static int rinfs_quota_index_read(RinFS_Mount* mount,
     int error;
     if (index_out != NULL) rinfs_memset(index_out, 0, sizeof(*index_out));
     if (mount == NULL || index_out == NULL) return RINFS_ERR_INVAL;
-    error = rinfs_xattr_get(
+    error = rinfs_xattr_get_internal(
         mount, RINFS_INODE_ROOT, RINFS_QUOTA_INDEX_XATTR,
         (uint32_t)sizeof(RINFS_QUOTA_INDEX_XATTR) - 1u,
         value, sizeof(value), &value_length);
@@ -22253,7 +23403,7 @@ static int rinfs_quota_index_page_load(
         block_size > RINFS_MAX_BLOCK_SIZE ||
         !rinfs_valid_allocated_block(mount, block_number))
         return RINFS_ERR_CORRUPT;
-    error = rinfs_block_read(mount, block_number, block);
+    error = rinfs_block_read_internal(mount, block_number, block);
     if (error != RINFS_OK) return error;
     capacity = (block_size - RINFS_QUOTA_BLOCK_HEADER_BYTES) /
                (uint32_t)sizeof(RinFS_QuotaRecordV1);
@@ -22517,7 +23667,7 @@ static int rinfs_quota_record_load(RinFS_Mount* mount, uint32_t type,
             ? RINFS_ERR_NOENT : RINFS_ERR_CORRUPT;
     }
     if (error != RINFS_ERR_NOENT) return error;
-    error = rinfs_xattr_get(mount, RINFS_INODE_ROOT, key_buffer, key_length,
+    error = rinfs_xattr_get_internal(mount, RINFS_INODE_ROOT, key_buffer, key_length,
                             record_out, sizeof(*record_out), &value_length);
     if (error != RINFS_OK) return error;
     if (value_length != sizeof(*record_out) ||
@@ -22557,7 +23707,7 @@ static int rinfs_quota_usage_scan(RinFS_Mount* mount, uint32_t type,
     for (bitmap_index = 0u; bitmap_index < bitmap_blocks; ++bitmap_index) {
         uint64_t first_ino = bitmap_index * bits_per_block + 1u;
         uint64_t bit;
-        error = rinfs_block_read(mount,
+        error = rinfs_block_read_internal(mount,
                                  mount->sb.s_inode_bitmap + bitmap_index,
                                  bitmap);
         if (error != RINFS_OK) break;
@@ -22568,7 +23718,7 @@ static int rinfs_quota_usage_scan(RinFS_Mount* mount, uint32_t type,
             if (ino > mount->sb.s_inode_count) break;
             if ((bitmap[bit >> 3u] & (uint8_t)(1u << (bit & 7u))) == 0u)
                 continue;
-            error = rinfs_inode_read(mount, ino, &inode);
+            error = rinfs_inode_read_internal(mount, ino, &inode);
             if (error != RINFS_OK) break;
             project_id = rinfs_inode_project_id(mount, &inode);
             if ((type == RINFS_QUOTA_UID && inode.i_uid != id) ||
@@ -22671,7 +23821,7 @@ static int rinfs_quota_table_load(RinFS_Mount* mount,
         RinFS_Inode root;
         uint32_t possible_records;
         if (names == NULL) return RINFS_ERR_NOMEM;
-        error = rinfs_inode_read(mount, RINFS_INODE_ROOT, &root);
+        error = rinfs_inode_read_internal(mount, RINFS_INODE_ROOT, &root);
         if (error != RINFS_OK) {
             rinfs_free(names);
             return error;
@@ -22697,8 +23847,9 @@ static int rinfs_quota_table_load(RinFS_Mount* mount,
             error = RINFS_ERR_NOMEM;
             goto legacy_done;
         }
-        error = rinfs_xattr_list(mount, RINFS_INODE_ROOT, (char*)names,
-                                 block_size, &names_length);
+        error = rinfs_xattr_list_internal(
+            mount, RINFS_INODE_ROOT, (char*)names, block_size,
+            &names_length);
         if (error == RINFS_ERR_NOENT) error = RINFS_OK;
         if (error != RINFS_OK) goto legacy_done;
         for (uint32_t name_offset = 0u; name_offset < names_length;) {
@@ -22722,7 +23873,7 @@ static int rinfs_quota_table_load(RinFS_Mount* mount,
                 error = RINFS_ERR_CORRUPT;
                 goto legacy_done;
             }
-            error = rinfs_xattr_get(
+            error = rinfs_xattr_get_internal(
                 mount, RINFS_INODE_ROOT, name, name_length, &record,
                 sizeof(record), &value_length);
             if (error != RINFS_OK || value_length != sizeof(record) ||
@@ -22799,14 +23950,14 @@ static int rinfs_quota_index_publish_xattr(
         return RINFS_ERR_INVAL;
     error = rinfs_mount_operation_scope_begin(mount, &operation);
     if (error != RINFS_OK) return error;
-    error = rinfs_inode_read(mount, RINFS_INODE_ROOT, &observed);
+    error = rinfs_inode_read_internal(mount, RINFS_INODE_ROOT, &observed);
     if (error != RINFS_OK) goto done;
     observed_generation = observed.i_generation;
     error = rinfs_content_lease_acquire(
         mount, RINFS_INODE_ROOT, observed_generation, 1, &lease,
         &lease_generation);
     if (error != RINFS_OK) goto done;
-    error = rinfs_inode_read(mount, RINFS_INODE_ROOT, &inode);
+    error = rinfs_inode_read_internal(mount, RINFS_INODE_ROOT, &inode);
     if (error != RINFS_OK) goto done;
     if (inode.i_generation != observed.i_generation ||
         inode.i_version != observed.i_version ||
@@ -22982,7 +24133,7 @@ static int rinfs_quota_table_store(RinFS_Mount* mount,
             goto done;
         }
         for (uint32_t page = 0u; page < block_count; ++page) {
-            error = rinfs_block_alloc(mount, &blocks[page]);
+            error = rinfs_block_alloc_internal(mount, &blocks[page]);
             if (error != RINFS_OK) goto done;
             ++allocated_count;
         }
@@ -23044,7 +24195,7 @@ static int rinfs_quota_table_store(RinFS_Mount* mount,
                     mount, old_index, page_index, old_block_number,
                     old_page, &page_records, &next_block);
                 if (page_error != RINFS_OK ||
-                    rinfs_block_free(mount, old_block_number) != RINFS_OK) {
+                    rinfs_block_free_internal(mount, old_block_number) != RINFS_OK) {
                     rinfs_mount_force_readonly(mount);
                     if (error == RINFS_OK)
                         error = page_error != RINFS_OK
@@ -23066,7 +24217,7 @@ done:
     if (!published) {
         for (uint32_t index = 0u; index < allocated_count; ++index) {
             if (blocks != NULL &&
-                rinfs_block_free(mount, blocks[index]) != RINFS_OK) {
+                rinfs_block_free_internal(mount, blocks[index]) != RINFS_OK) {
                 rinfs_mount_force_readonly(mount);
                 if (error == RINFS_OK) error = RINFS_ERR_IO;
                 break;
@@ -23157,6 +24308,7 @@ static void rinfs_quota_warning_notify(RinFS_Mount* mount, uint32_t type,
 
 int rinfs_quota_set(RinFS_Mount* mount, const RinFS_QuotaV1* quota) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_QuotaVolumeLock* quota_lock = NULL;
     RinFS_QuotaRecordV1 record;
     uint64_t now;
     uint64_t blocks_used = 0u;
@@ -23180,8 +24332,8 @@ int rinfs_quota_set(RinFS_Mount* mount, const RinFS_QuotaV1* quota) {
         return RINFS_ERR_INVAL;
     error = rinfs_mount_operation_scope_begin(mount, &operation);
     if (error != RINFS_OK) return error;
-    error = rinfs_shared_lock_acquire(mount, &mount->quota_operation_lock,
-                                      &lock_recovered, &lock_owner);
+    error = rinfs_quota_volume_lock_acquire(
+        mount, &quota_lock, &lock_recovered, &lock_owner);
     if (error != RINFS_OK) goto done;
     quota_locked = 1;
     if (quota->flags == 0u) {
@@ -23291,8 +24443,11 @@ int rinfs_quota_set(RinFS_Mount* mount, const RinFS_QuotaV1* quota) {
     }
 done:
     if (quota_locked) {
-        int unlock_error = rinfs_shared_lock_release(
-            mount, &mount->quota_operation_lock);
+        int generation_error = rinfs_quota_volume_generation_advance(
+            mount, quota_lock);
+        if (error == RINFS_OK && generation_error != RINFS_OK)
+            error = generation_error;
+        int unlock_error = rinfs_quota_volume_lock_release(mount, quota_lock);
         if (error == RINFS_OK) error = unlock_error;
     }
     (void)lock_recovered;
@@ -23303,6 +24458,7 @@ done:
 int rinfs_quota_query(RinFS_Mount* mount, uint32_t quota_type, uint32_t id,
                       RinFS_QuotaV1* quota_out) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_QuotaVolumeLock* quota_lock = NULL;
     RinFS_QuotaRecordV1 record;
     uint64_t now;
     int lock_recovered = 0;
@@ -23313,8 +24469,8 @@ int rinfs_quota_query(RinFS_Mount* mount, uint32_t quota_type, uint32_t id,
     if (mount == NULL || quota_out == NULL) return RINFS_ERR_INVAL;
     error = rinfs_mount_operation_scope_begin(mount, &operation);
     if (error != RINFS_OK) return error;
-    error = rinfs_shared_lock_acquire(mount, &mount->quota_operation_lock,
-                                      &lock_recovered, &lock_owner);
+    error = rinfs_quota_volume_lock_acquire(
+        mount, &quota_lock, &lock_recovered, &lock_owner);
     if (error != RINFS_OK) goto done;
     quota_locked = 1;
     error = rinfs_quota_record_load(mount, quota_type, id, &record, NULL,
@@ -23360,8 +24516,7 @@ int rinfs_quota_query(RinFS_Mount* mount, uint32_t quota_type, uint32_t id,
     }
 done:
     if (quota_locked) {
-        int unlock_error = rinfs_shared_lock_release(
-            mount, &mount->quota_operation_lock);
+        int unlock_error = rinfs_quota_volume_lock_release(mount, quota_lock);
         if (error == RINFS_OK) error = unlock_error;
     }
     (void)lock_recovered;
@@ -23373,6 +24528,7 @@ done:
 
 typedef struct {
     RinFS_Mount* mount;
+    RinFS_QuotaVolumeLock* volume_lock;
     uint32_t locked;
 } RinFS_QuotaOperation;
 
@@ -23524,8 +24680,8 @@ static int rinfs_quota_operation_lock(
     if (operation != NULL) rinfs_memset(operation, 0, sizeof(*operation));
     if (mount == NULL || !mount->mounted || operation == NULL)
         return RINFS_ERR_INVAL;
-    error = rinfs_shared_lock_acquire(mount, &mount->quota_operation_lock,
-                                      &recovered, &recovered_owner);
+    error = rinfs_quota_volume_lock_acquire(
+        mount, &operation->volume_lock, &recovered, &recovered_owner);
     if (error != RINFS_OK) return error;
     operation->mount = mount;
     operation->locked = 1u;
@@ -23534,23 +24690,92 @@ static int rinfs_quota_operation_lock(
     return RINFS_OK;
 }
 
+static int rinfs_quota_reserve_owners_locked(
+    RinFS_Mount* mount, uint32_t uid, uint32_t gid, uint32_t project_id,
+    uint64_t block_delta, uint64_t inode_delta);
+
 static int rinfs_quota_operation_check(
     RinFS_QuotaOperation* operation, uint32_t uid, uint32_t gid,
     uint32_t project_id, uint64_t block_delta, uint64_t inode_delta) {
-    int error;
     if (operation == NULL || operation->locked == 0u ||
         operation->mount == NULL)
         return RINFS_ERR_INVAL;
-    error = rinfs_quota_reserve_one(operation->mount, RINFS_QUOTA_UID, uid,
+    return rinfs_quota_reserve_owners_locked(
+        operation->mount, uid, gid, project_id, block_delta, inode_delta);
+}
+
+static int rinfs_quota_reserve_owners_locked(
+    RinFS_Mount* mount, uint32_t uid, uint32_t gid, uint32_t project_id,
+    uint64_t block_delta, uint64_t inode_delta) {
+    int error;
+    if (mount == NULL || !mount->mounted) return RINFS_ERR_INVAL;
+    error = rinfs_quota_reserve_one(mount, RINFS_QUOTA_UID, uid,
                                     block_delta, inode_delta);
     if (error == RINFS_OK)
         error = rinfs_quota_reserve_one(
-            operation->mount, RINFS_QUOTA_GID, gid, block_delta,
-            inode_delta);
+            mount, RINFS_QUOTA_GID, gid, block_delta, inode_delta);
     if (error == RINFS_OK)
         error = rinfs_quota_reserve_one(
-            operation->mount, RINFS_QUOTA_PROJECT, project_id,
-            block_delta, inode_delta);
+            mount, RINFS_QUOTA_PROJECT, project_id, block_delta,
+            inode_delta);
+    return error;
+}
+
+/* Caller must already hold the volume gate. Xattr blocks are included in
+ * i_blocks, so first-block publication must reserve the owning IDs before the
+ * copy-on-write allocation becomes visible. */
+static int rinfs_quota_reserve_inode_blocks_locked(
+    RinFS_Mount* mount, const RinFS_Inode* inode,
+    uint64_t block_units) {
+    if (mount == NULL || inode == NULL || !mount->mounted)
+        return RINFS_ERR_INVAL;
+    if (block_units == 0u) return RINFS_OK;
+    return rinfs_quota_reserve_owners_locked(
+        mount, inode->i_uid, inode->i_gid,
+        rinfs_inode_project_id(mount, inode), block_units, 0u);
+}
+
+static int rinfs_quota_reserve_inode_dimension_locked(
+    RinFS_Mount* mount, uint32_t quota_type, uint32_t old_id,
+    uint32_t new_id, uint64_t old_blocks, uint64_t new_blocks) {
+    uint64_t block_delta = 0u;
+    uint64_t inode_delta = 0u;
+    if (old_id != new_id) {
+        block_delta = new_blocks;
+        inode_delta = 1u;
+    } else if (new_blocks > old_blocks) {
+        block_delta = new_blocks - old_blocks;
+    }
+    if (block_delta == 0u && inode_delta == 0u) return RINFS_OK;
+    return rinfs_quota_reserve_one(
+        mount, quota_type, new_id, block_delta, inode_delta);
+}
+
+/* Public raw inode writes carry enough identity and i_blocks information to
+ * enforce the quota deltas even though the lower-level allocator API does
+ * not know which inode will eventually own an allocated block. */
+static int rinfs_quota_inode_write_reserve_locked(
+    RinFS_Mount* mount, const RinFS_Inode* current,
+    const RinFS_Inode* candidate) {
+    uint32_t current_project;
+    uint32_t candidate_project;
+    int error;
+    if (mount == NULL || current == NULL || candidate == NULL ||
+        !mount->mounted)
+        return RINFS_ERR_INVAL;
+    current_project = rinfs_inode_project_id(mount, current);
+    candidate_project = rinfs_inode_project_id(mount, candidate);
+    error = rinfs_quota_reserve_inode_dimension_locked(
+        mount, RINFS_QUOTA_UID, current->i_uid, candidate->i_uid,
+        current->i_blocks, candidate->i_blocks);
+    if (error == RINFS_OK)
+        error = rinfs_quota_reserve_inode_dimension_locked(
+            mount, RINFS_QUOTA_GID, current->i_gid, candidate->i_gid,
+            current->i_blocks, candidate->i_blocks);
+    if (error == RINFS_OK)
+        error = rinfs_quota_reserve_inode_dimension_locked(
+            mount, RINFS_QUOTA_PROJECT, current_project, candidate_project,
+            current->i_blocks, candidate->i_blocks);
     return error;
 }
 
@@ -23559,8 +24784,15 @@ static int rinfs_quota_operation_end(RinFS_QuotaOperation* operation,
     int unlock_error = RINFS_OK;
     if (operation != NULL && operation->locked != 0u &&
         operation->mount != NULL) {
-        unlock_error = rinfs_shared_lock_release(
-            operation->mount, &operation->mount->quota_operation_lock);
+        unlock_error = rinfs_quota_volume_generation_advance(
+            operation->mount, operation->volume_lock);
+        if (unlock_error != RINFS_OK)
+            rinfs_mount_force_readonly(operation->mount);
+        {
+            int release_error = rinfs_quota_volume_lock_release(
+                operation->mount, operation->volume_lock);
+            if (unlock_error == RINFS_OK) unlock_error = release_error;
+        }
         operation->locked = 0u;
     }
     return unlock_error == RINFS_OK || operation_error != RINFS_OK
@@ -23605,11 +24837,11 @@ static int rinfs_quota_parent_growth_reserve(
             (uint8_t)name[index] == 0x7fu)
             return RINFS_OK;
     }
-    error = rinfs_inode_read(mount, parent_ino, &parent);
+    error = rinfs_inode_read_internal(mount, parent_ino, &parent);
     if (error != RINFS_OK) return error;
     if ((parent.i_mode >> 12u) != RINFS_FT_DIR)
         return RINFS_ERR_NOTDIR;
-    error = rinfs_lookup(mount, parent_ino, name, &existing_ino);
+    error = rinfs_lookup_unscoped(mount, parent_ino, name, &existing_ino);
     if (error == RINFS_OK) return RINFS_OK; /* Duplicate; no new block. */
     if (error != RINFS_ERR_NOENT) return error;
     block_size = mount->sb.s_block_size;
@@ -23626,7 +24858,7 @@ static int rinfs_quota_parent_growth_reserve(
         error = get_file_block(mount, &parent, logical, &physical);
         if (error != RINFS_OK) goto done;
         if (physical == 0u) continue;
-        error = rinfs_block_read(mount, physical, block);
+        error = rinfs_block_read_internal(mount, physical, block);
         if (error != RINFS_OK) goto done;
         while (block_offset + RINFS_DIRENT_HEADER_SIZE <= block_size) {
             RinFS_DirEntry* entry =
@@ -23688,7 +24920,7 @@ static int rinfs_quota_parent_growth_reserve(
                 }
                 for (uint32_t level = 0u; level + 1u < depth; ++level) {
                     uint64_t child;
-                    error = rinfs_block_read(mount, current, pointers);
+                    error = rinfs_block_read_internal(mount, current, pointers);
                     if (error != RINFS_OK) break;
                     child = pointers[indices[level]];
                     if (child == 0u) {
@@ -23703,7 +24935,7 @@ static int rinfs_quota_parent_growth_reserve(
                     current = child;
                 }
                 if (error == RINFS_OK && !missing) {
-                    error = rinfs_block_read(mount, current, pointers);
+                    error = rinfs_block_read_internal(mount, current, pointers);
                     if (error == RINFS_OK)
                         needed_blocks = pointers[indices[depth - 1u]] == 0u
                             ? 1u : 0u;
@@ -23727,15 +24959,16 @@ done:
     return error;
 }
 
-static int rinfs_quota_create_begin(
+static int rinfs_quota_create_reserve_locked(
     RinFS_Mount* mount, uint64_t parent_ino, uint32_t uid, uint32_t gid,
     const char* name, uint64_t initial_block_units,
     RinFS_QuotaOperation* operation) {
     RinFS_Inode parent;
     int error;
-    error = rinfs_quota_operation_lock(mount, operation);
-    if (error != RINFS_OK) return error;
-    error = rinfs_inode_read(mount, parent_ino, &parent);
+    if (mount == NULL || operation == NULL || operation->locked == 0u ||
+        operation->mount != mount)
+        return RINFS_ERR_INVAL;
+    error = rinfs_inode_read_internal(mount, parent_ino, &parent);
     if (error == RINFS_OK)
         error = rinfs_quota_operation_check(
             operation, uid,
@@ -23745,6 +24978,17 @@ static int rinfs_quota_create_begin(
     if (error == RINFS_OK && name != NULL)
         error = rinfs_quota_parent_growth_reserve(
             operation, parent_ino, name);
+    return error;
+}
+
+static int rinfs_quota_create_begin(
+    RinFS_Mount* mount, uint64_t parent_ino, uint32_t uid, uint32_t gid,
+    const char* name, uint64_t initial_block_units,
+    RinFS_QuotaOperation* operation) {
+    int error = rinfs_quota_operation_lock(mount, operation);
+    if (error != RINFS_OK) return error;
+    error = rinfs_quota_create_reserve_locked(
+        mount, parent_ino, uid, gid, name, initial_block_units, operation);
     if (error != RINFS_OK)
         return rinfs_quota_operation_end(operation, error);
     return RINFS_OK;
@@ -23753,6 +24997,7 @@ static int rinfs_quota_create_begin(
 int rinfs_inode_project_id_set(RinFS_Mount* mount, uint64_t ino,
                                uint32_t project_id) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_QuotaVolumeLock* quota_lock = NULL;
     RinFS_Inode inode;
     uint32_t old_project_id;
     int lock_recovered = 0;
@@ -23763,8 +25008,8 @@ int rinfs_inode_project_id_set(RinFS_Mount* mount, uint64_t ino,
         return RINFS_ERR_INVAL;
     error = rinfs_mount_operation_scope_begin(mount, &operation);
     if (error != RINFS_OK) return error;
-    error = rinfs_shared_lock_acquire(mount, &mount->quota_operation_lock,
-                                      &lock_recovered, &lock_owner);
+    error = rinfs_quota_volume_lock_acquire(
+        mount, &quota_lock, &lock_recovered, &lock_owner);
     if (error != RINFS_OK) goto done;
     quota_locked = 1;
     error = rinfs_mount_prepare_write(mount);
@@ -23772,7 +25017,7 @@ int rinfs_inode_project_id_set(RinFS_Mount* mount, uint64_t ino,
     error = rinfs_enable_incompat_feature(
         mount, RINFS_FEATURE_INCOMPAT_PROJECT_IDS);
     if (error != RINFS_OK) goto done;
-    error = rinfs_inode_read(mount, ino, &inode);
+    error = rinfs_inode_read_internal(mount, ino, &inode);
     if (error != RINFS_OK) goto done;
     if (!rinfs_inode_time_metadata_valid(mount, &inode)) {
         error = RINFS_ERR_CORRUPT;
@@ -23786,11 +25031,14 @@ int rinfs_inode_project_id_set(RinFS_Mount* mount, uint64_t ino,
     }
     rinfs_inode_project_id_set_raw(&inode, project_id);
     rinfs_touch_changed(&inode);
-    error = rinfs_inode_write(mount, ino, &inode);
+    error = rinfs_inode_write_internal(mount, ino, &inode);
 done:
     if (quota_locked) {
-        int unlock_error = rinfs_shared_lock_release(
-            mount, &mount->quota_operation_lock);
+        int generation_error = rinfs_quota_volume_generation_advance(
+            mount, quota_lock);
+        if (error == RINFS_OK && generation_error != RINFS_OK)
+            error = generation_error;
+        int unlock_error = rinfs_quota_volume_lock_release(mount, quota_lock);
         if (error == RINFS_OK) error = unlock_error;
     }
     (void)lock_recovered;
@@ -23815,7 +25063,7 @@ int rinfs_inode_write_with_quota(RinFS_Mount* mount, uint64_t ino,
     if (error != RINFS_OK) return error;
     error = rinfs_quota_operation_lock(mount, &quota_operation);
     if (error != RINFS_OK) goto done;
-    error = rinfs_inode_read(mount, ino, &current);
+    error = rinfs_inode_read_internal(mount, ino, &current);
     if (error != RINFS_OK) goto done;
     if (current.i_generation == 0u ||
         inode->i_generation != current.i_generation) {
@@ -23863,7 +25111,7 @@ int rinfs_inode_write_with_quota(RinFS_Mount* mount, uint64_t ino,
             new_project_id != old_project_id ? 1u : 0u);
         if (error != RINFS_OK) goto done;
     }
-    error = rinfs_inode_write(mount, ino, inode);
+    error = rinfs_inode_write_internal(mount, ino, inode);
 done:
     error = rinfs_quota_operation_end(&quota_operation, error);
     return rinfs_mount_operation_scope_finish(&scope, error);
@@ -23932,7 +25180,7 @@ static int rinfs_set_volume_name_unscoped(RinFS_Mount* mount,
         mount->sb.s_volume_name[index] = 0;
     for (index = 0u; index < name_length; ++index)
         mount->sb.s_volume_name[index] = name[index];
-    error = rinfs_sync(mount);
+    error = rinfs_sync_internal(mount);
     if (error != RINFS_OK) {
         for (index = 0u; index < sizeof(previous); ++index)
             mount->sb.s_volume_name[index] = previous[index];
@@ -23976,7 +25224,7 @@ static int rinfs_content_snapshot_begin_unscoped(
         return RINFS_ERR_INVAL;
     rinfs_memset(snapshot, 0, sizeof(*snapshot));
     for (;;) {
-        err = rinfs_inode_read(mount, ino, &observed);
+        err = rinfs_inode_read_internal(mount, ino, &observed);
         if (err != RINFS_OK) return err;
         if ((observed.i_mode >> 12u) != RINFS_FT_REG)
             return RINFS_ERR_INVAL;
@@ -23984,7 +25232,7 @@ static int rinfs_content_snapshot_begin_unscoped(
             mount, ino, observed.i_generation, 0, &lease,
             &lease_generation);
         if (err != RINFS_OK) return err;
-        err = rinfs_inode_read(mount, ino, &snapshot->inode);
+        err = rinfs_inode_read_internal(mount, ino, &snapshot->inode);
         if (err == RINFS_OK &&
             snapshot->inode.i_generation == observed.i_generation &&
             (snapshot->inode.i_mode >> 12u) == RINFS_FT_REG) {
@@ -24026,6 +25274,7 @@ static int rinfs_content_snapshot_begin_unscoped(
 int rinfs_content_snapshot_begin(RinFS_Mount* mount, uint64_t ino,
                                  RinFS_ContentSnapshot* snapshot) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
     int error;
     if (!mount || !snapshot || !mount->mounted || ino == 0u ||
         ino > mount->sb.s_inode_count)
@@ -24033,13 +25282,28 @@ int rinfs_content_snapshot_begin(RinFS_Mount* mount, uint64_t ino,
     rinfs_memset(snapshot, 0, sizeof(*snapshot));
     error = rinfs_mount_operation_scope_begin(mount, &operation);
     if (error != RINFS_OK) return error;
+    error = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (error != RINFS_OK)
+        return rinfs_mount_operation_scope_finish(&operation, error);
     error = rinfs_content_snapshot_begin_unscoped(mount, ino, snapshot);
+    error = (int)rinfs_volume_operation_scope_finish(
+        &volume_operation, error);
+    if (error != RINFS_OK && snapshot->active != 0u) {
+        int released = 0;
+        int cleanup_error = rinfs_content_lease_release_ex(
+            snapshot->mount, snapshot->inode_num,
+            snapshot->inode_generation, snapshot->lease_generation,
+            0, &released, 0u, 0);
+        if (released) rinfs_memset(snapshot, 0, sizeof(*snapshot));
+        if (cleanup_error != RINFS_OK) error = cleanup_error;
+    }
     return rinfs_mount_operation_scope_finish(&operation, error);
 }
 
 int rinfs_content_snapshot_read_exact(RinFS_ContentSnapshot* snapshot,
                                       void* output, uint64_t size) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
     uint8_t* destination = (uint8_t*)output;
     uint8_t* bounce = NULL;
     uint64_t position = 0u;
@@ -24051,6 +25315,10 @@ int rinfs_content_snapshot_read_exact(RinFS_ContentSnapshot* snapshot,
     if (size != snapshot->inode.i_size) return RINFS_ERR_INVAL;
     err = rinfs_mount_operation_scope_begin(snapshot->mount, &operation);
     if (err != RINFS_OK) return err;
+    err = rinfs_volume_operation_scope_begin(
+        snapshot->mount, &volume_operation);
+    if (err != RINFS_OK)
+        return rinfs_mount_operation_scope_finish(&operation, err);
     block_size = snapshot->mount->sb.s_block_size;
     while (position < size) {
         uint64_t physical = 0u;
@@ -24101,7 +25369,7 @@ int rinfs_content_snapshot_read_exact(RinFS_ContentSnapshot* snapshot,
         if (physical == 0u) {
             rinfs_memset(destination + position, 0, chunk);
         } else if (chunk == block_size) {
-            err = rinfs_block_read(snapshot->mount, physical,
+            err = rinfs_block_read_internal(snapshot->mount, physical,
                                    destination + position);
             if (err != RINFS_OK) break;
         } else {
@@ -24110,7 +25378,7 @@ int rinfs_content_snapshot_read_exact(RinFS_ContentSnapshot* snapshot,
                 err = RINFS_ERR_NOMEM;
                 break;
             }
-            err = rinfs_block_read(snapshot->mount, physical, bounce);
+            err = rinfs_block_read_internal(snapshot->mount, physical, bounce);
             if (err == RINFS_OK)
                 rinfs_memcpy(destination + position, bounce, chunk);
             rinfs_free(bounce);
@@ -24119,11 +25387,14 @@ int rinfs_content_snapshot_read_exact(RinFS_ContentSnapshot* snapshot,
         }
         position += chunk;
     }
+    err = (int)rinfs_volume_operation_scope_finish(
+        &volume_operation, err);
     return rinfs_mount_operation_scope_finish(&operation, err);
 }
 
 int rinfs_content_snapshot_revalidate(RinFS_ContentSnapshot* snapshot) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
     RinFS_Inode current;
     int err;
     if (!snapshot || snapshot->active != RINFS_CONTENT_SNAPSHOT_ACTIVE ||
@@ -24131,16 +25402,23 @@ int rinfs_content_snapshot_revalidate(RinFS_ContentSnapshot* snapshot) {
         return RINFS_ERR_INVAL;
     err = rinfs_mount_operation_scope_begin(snapshot->mount, &operation);
     if (err != RINFS_OK) return err;
-    err = rinfs_inode_read(snapshot->mount, snapshot->inode_num, &current);
+    err = rinfs_volume_operation_scope_begin(
+        snapshot->mount, &volume_operation);
+    if (err != RINFS_OK)
+        return rinfs_mount_operation_scope_finish(&operation, err);
+    err = rinfs_inode_read_internal(snapshot->mount, snapshot->inode_num, &current);
     if (err == RINFS_OK &&
         !rinfs_content_inode_equal(snapshot->mount, &snapshot->inode,
                                    &current))
         err = RINFS_ERR_STALE;
+    err = (int)rinfs_volume_operation_scope_finish(
+        &volume_operation, err);
     return rinfs_mount_operation_scope_finish(&operation, err);
 }
 
 int rinfs_content_snapshot_end(RinFS_ContentSnapshot* snapshot) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
     int released = 0;
     int err;
     if (!snapshot || !snapshot->active) return RINFS_OK;
@@ -24149,10 +25427,16 @@ int rinfs_content_snapshot_end(RinFS_ContentSnapshot* snapshot) {
         return RINFS_ERR_CORRUPT;
     err = rinfs_mount_operation_scope_begin(snapshot->mount, &operation);
     if (err != RINFS_OK) return err;
+    err = rinfs_volume_operation_scope_begin(
+        snapshot->mount, &volume_operation);
+    if (err != RINFS_OK)
+        return rinfs_mount_operation_scope_finish(&operation, err);
     err = rinfs_content_lease_release_ex(
         snapshot->mount, snapshot->inode_num, snapshot->inode_generation,
         snapshot->lease_generation, 0, &released, 0u, 0);
     if (released) rinfs_memset(snapshot, 0, sizeof(*snapshot));
+    err = (int)rinfs_volume_operation_scope_finish(
+        &volume_operation, err);
     return rinfs_mount_operation_scope_finish(&operation, err);
 }
 
@@ -24193,7 +25477,7 @@ static int rinfs_mmap_source_create_core(
     if (err == RINFS_OK && lease_token != file->content_pin_token)
         err = RINFS_ERR_STALE;
     if (err == RINFS_OK)
-        err = rinfs_inode_read(file->mount, file->inode_num, &inode);
+        err = rinfs_inode_read_internal(file->mount, file->inode_num, &inode);
     if (err == RINFS_OK &&
         (inode.i_generation != file->content_pin_generation ||
          (inode.i_mode >> 12u) != RINFS_FT_REG)) {
@@ -24232,6 +25516,7 @@ int rinfs_mmap_source_create(const RinFS_File* file,
                              uint64_t* reference_generation_out,
                              uint64_t* reference_cookie_out) {
     RinFS_CloseReferenceOperationLease operation;
+    RinFS_VolumeOperationScope volume_operation = {0};
     int result;
     int release_result;
     if (source_out) *source_out = NULL;
@@ -24241,9 +25526,15 @@ int rinfs_mmap_source_create(const RinFS_File* file,
     if (reference_cookie_out) *reference_cookie_out = 0u;
     result = rinfs_file_operation_begin(file, &operation);
     if (result != RINFS_OK) return result;
-    result = rinfs_mmap_source_create_core(
-        file, source_out, inode_out, size_out,
-        reference_generation_out, reference_cookie_out);
+    result = rinfs_volume_operation_scope_begin(
+        file->mount, &volume_operation);
+    if (result == RINFS_OK) {
+        result = rinfs_mmap_source_create_core(
+            file, source_out, inode_out, size_out,
+            reference_generation_out, reference_cookie_out);
+        result = (int)rinfs_volume_operation_scope_finish(
+            &volume_operation, result);
+    }
     release_result = rinfs_close_ref_end_operation(&operation);
     return release_result == RINFS_OK ? result : release_result;
 }
@@ -24323,6 +25614,75 @@ static int rinfs_mmap_source_copy_identity(
     return err;
 }
 
+typedef struct {
+    RinFS_MmapSource* source;
+    RinFS_VolumeOperationScope volume_operation;
+    uint64_t reference_generation;
+    uint64_t reference_cookie;
+    uint32_t active;
+} RinFS_MmapSourceVolumeOperation;
+
+static int rinfs_mmap_source_volume_operation_begin(
+    RinFS_MmapSource* source, uint64_t reference_generation,
+    uint64_t reference_cookie, RinFS_MmapSourceVolumeOperation* operation) {
+    int error;
+    if (operation != NULL) rinfs_memset(operation, 0, sizeof(*operation));
+    if (source == NULL || operation == NULL) return RINFS_ERR_INVAL;
+    error = rinfs_mmap_source_begin_operation(
+        source, reference_generation, reference_cookie);
+    if (error != RINFS_OK) return error;
+    operation->source = source;
+    operation->reference_generation = reference_generation;
+    operation->reference_cookie = reference_cookie;
+    operation->active = 1u;
+    if (source->mount == NULL) {
+        error = RINFS_ERR_STALE;
+    } else {
+        error = rinfs_volume_operation_scope_begin(
+            source->mount, &operation->volume_operation);
+    }
+    if (error != RINFS_OK) {
+        rinfs_mmap_source_end_operation(
+            source, reference_generation, reference_cookie);
+        rinfs_memset(operation, 0, sizeof(*operation));
+    }
+    return error;
+}
+
+static int64_t rinfs_mmap_source_volume_operation_finish_scope(
+    RinFS_MmapSourceVolumeOperation* operation, int64_t operation_result,
+    int mutation) {
+    if (operation == NULL || operation->active != 1u ||
+        operation->source == NULL || (mutation != 0 && mutation != 1))
+        return RINFS_ERR_INVAL;
+    return mutation
+        ? rinfs_volume_operation_scope_finish_mutation(
+            &operation->volume_operation, operation_result)
+        : rinfs_volume_operation_scope_finish(
+            &operation->volume_operation, operation_result);
+}
+
+static int rinfs_mmap_source_volume_operation_end(
+    RinFS_MmapSourceVolumeOperation* operation) {
+    if (operation == NULL || operation->active != 1u ||
+        operation->source == NULL)
+        return RINFS_ERR_INVAL;
+    rinfs_mmap_source_end_operation(
+        operation->source, operation->reference_generation,
+        operation->reference_cookie);
+    rinfs_memset(operation, 0, sizeof(*operation));
+    return RINFS_OK;
+}
+
+static int64_t rinfs_mmap_source_volume_operation_finish(
+    RinFS_MmapSourceVolumeOperation* operation, int64_t operation_result,
+    int mutation) {
+    int64_t result = rinfs_mmap_source_volume_operation_finish_scope(
+        operation, operation_result, mutation);
+    int end_error = rinfs_mmap_source_volume_operation_end(operation);
+    return result == RINFS_OK && end_error != RINFS_OK ? end_error : result;
+}
+
 static int rinfs_mmap_source_acquire_inode(
     RinFS_MmapSource* source, uint64_t expected_inode,
     uint64_t reference_generation, uint64_t reference_cookie,
@@ -24355,7 +25715,7 @@ static int rinfs_mmap_source_acquire_inode(
             lease_token, 0));
         return rinfs_content_unlock_status((RINFS_ERR_STALE), content_unlock_error);
     }
-    err = rinfs_inode_read(identity.mount, identity.inode_num, &inode);
+    err = rinfs_inode_read_internal(identity.mount, identity.inode_num, &inode);
     if (err != RINFS_OK) {
         rinfs_keep_first_error(&content_unlock_error, rinfs_content_lease_release(
             identity.mount, identity.inode_num, identity.inode_generation,
@@ -24422,7 +25782,7 @@ static int rinfs_mmap_source_get_page_impl(RinFS_MmapSource* source,
                 err = rinfs_page_cache_release(identity.mount, entry);
                 entry = NULL;
                 if (err != RINFS_OK) {
-                    (void)rinfs_page_cache_release_mapped_page(
+                    (void)rinfs_page_cache_release_mapped_page_unscoped(
                         identity.mount, physical);
                     goto get_page_done;
                 }
@@ -24455,17 +25815,34 @@ int rinfs_mmap_source_get_page(RinFS_MmapSource* source,
                                uint64_t reference_cookie,
                                uint64_t page_index,
                                uint64_t* physical_out) {
+    RinFS_MmapSourceVolumeOperation operation = {0};
     int err;
     if (physical_out) *physical_out = 0u;
     if (!physical_out) return RINFS_ERR_INVAL;
-    err = rinfs_mmap_source_begin_operation(
-        source, reference_generation, reference_cookie);
+    err = rinfs_mmap_source_volume_operation_begin(
+        source, reference_generation, reference_cookie, &operation);
     if (err != RINFS_OK) return err;
     err = rinfs_mmap_source_get_page_impl(
         source, expected_inode, reference_generation, reference_cookie,
         page_index, physical_out);
-    rinfs_mmap_source_end_operation(
-        source, reference_generation, reference_cookie);
+    {
+        RinFS_Mount* mount = source->mount;
+        int64_t finish_error =
+            rinfs_mmap_source_volume_operation_finish_scope(
+                &operation, err, 0);
+        if (finish_error != RINFS_OK && *physical_out != 0u) {
+            int release_error = rinfs_page_cache_release_mapped_page_unscoped(
+                mount, *physical_out);
+            *physical_out = 0u;
+            if (release_error != RINFS_OK)
+                finish_error = release_error;
+        }
+        err = (int)finish_error;
+    }
+    {
+        int end_error = rinfs_mmap_source_volume_operation_end(&operation);
+        if (err == RINFS_OK && end_error != RINFS_OK) err = end_error;
+    }
     return err;
 }
 
@@ -24473,6 +25850,7 @@ int rinfs_mmap_source_page_is_resident(
     RinFS_MmapSource* source, uint64_t expected_inode,
     uint64_t reference_generation, uint64_t reference_cookie,
     uint64_t page_index, int* resident_out) {
+    RinFS_MmapSourceVolumeOperation operation = {0};
     RinFS_Mount* mount;
     RinFS_PageCache* cache;
     RinFS_Inode inode;
@@ -24492,8 +25870,8 @@ int rinfs_mmap_source_page_is_resident(
     if (!resident_out || expected_inode == 0u ||
         page_index > UINT64_MAX / RINFS_PAGE_CACHE_PAGE_SIZE)
         return RINFS_ERR_INVAL;
-    err = rinfs_mmap_source_begin_operation(
-        source, reference_generation, reference_cookie);
+    err = rinfs_mmap_source_volume_operation_begin(
+        source, reference_generation, reference_cookie, &operation);
     if (err != RINFS_OK) return err;
 
     mount = source->mount;
@@ -24575,15 +25953,16 @@ done:
         cleanup_error = rinfs_content_lease_release(
             mount, inode_num, inode_generation, lease_token, 0);
     }
-    rinfs_mmap_source_end_operation(
-        source, reference_generation, reference_cookie);
-    return rinfs_content_unlock_status(err, cleanup_error);
+    err = (int)rinfs_content_unlock_status(err, cleanup_error);
+    return (int)rinfs_mmap_source_volume_operation_finish(
+        &operation, err, 0);
 }
 
 int rinfs_mmap_source_cachestat_range(
     RinFS_MmapSource* source, uint64_t expected_inode,
     uint64_t reference_generation, uint64_t reference_cookie,
     uint64_t offset, uint64_t length, RinFS_CachestatV1* stats_out) {
+    RinFS_MmapSourceVolumeOperation operation = {0};
     RinFS_Mount* mount = NULL;
     RinFS_PageCache* cache;
     RinFS_Inode inode;
@@ -24602,8 +25981,8 @@ int rinfs_mmap_source_cachestat_range(
     if (stats_out) rinfs_memset(stats_out, 0, sizeof(*stats_out));
     if (!stats_out || expected_inode == 0u) return RINFS_ERR_INVAL;
     rinfs_memset(&stats, 0, sizeof(stats));
-    err = rinfs_mmap_source_begin_operation(
-        source, reference_generation, reference_cookie);
+    err = rinfs_mmap_source_volume_operation_begin(
+        source, reference_generation, reference_cookie, &operation);
     if (err != RINFS_OK) return err;
 
     mount = source->mount;
@@ -24636,7 +26015,7 @@ int rinfs_mmap_source_cachestat_range(
         err = RINFS_ERR_STALE;
         goto done;
     }
-    err = rinfs_inode_read(mount, inode_num, &inode);
+    err = rinfs_inode_read_internal(mount, inode_num, &inode);
     if (err != RINFS_OK) goto done;
     if (inode.i_generation != inode_generation ||
         (inode.i_mode >> 12u) != RINFS_FT_REG) {
@@ -24750,8 +26129,8 @@ done:
             mount, inode_num, inode_generation, lease_token, 0);
     }
     err = (int)rinfs_content_unlock_status(err, cleanup_error);
-    rinfs_mmap_source_end_operation(
-        source, reference_generation, reference_cookie);
+    err = (int)rinfs_mmap_source_volume_operation_finish(
+        &operation, err, 0);
     if (err == RINFS_OK) *stats_out = stats;
     return err;
 }
@@ -24814,6 +26193,7 @@ int rinfs_mmap_source_get_page_view(RinFS_MmapSource* source,
                                     uint64_t reference_cookie,
                                     uint64_t page_index,
                                     RinFS_PageCacheView* view_out) {
+    RinFS_MmapSourceVolumeOperation operation = {0};
     int err;
     if (view_out) {
         view_out->data = NULL;
@@ -24821,14 +26201,34 @@ int rinfs_mmap_source_get_page_view(RinFS_MmapSource* source,
         view_out->cache_token = 0u;
     }
     if (!view_out) return RINFS_ERR_INVAL;
-    err = rinfs_mmap_source_begin_operation(
-        source, reference_generation, reference_cookie);
+    err = rinfs_mmap_source_volume_operation_begin(
+        source, reference_generation, reference_cookie, &operation);
     if (err != RINFS_OK) return err;
     err = rinfs_mmap_source_get_page_view_impl(
         source, expected_inode, reference_generation, reference_cookie,
         page_index, view_out);
-    rinfs_mmap_source_end_operation(
-        source, reference_generation, reference_cookie);
+    {
+        RinFS_Mount* mount = source->mount;
+        int64_t finish_error =
+            rinfs_mmap_source_volume_operation_finish_scope(
+                &operation, err, 0);
+        if (finish_error != RINFS_OK && view_out->cache_token != 0u) {
+            int release_error = rinfs_page_cache_release_view_unscoped(
+                mount, view_out->cache_token);
+            if (release_error != RINFS_OK)
+                finish_error = release_error;
+        }
+        err = (int)finish_error;
+    }
+    {
+        int end_error = rinfs_mmap_source_volume_operation_end(&operation);
+        if (err == RINFS_OK && end_error != RINFS_OK) err = end_error;
+    }
+    if (err != RINFS_OK) {
+        view_out->data = NULL;
+        view_out->physical_address = 0u;
+        view_out->cache_token = 0u;
+    }
     return err;
 }
 
@@ -24866,7 +26266,7 @@ static int rinfs_mmap_source_retain_page_impl(RinFS_MmapSource* source,
         } else {
             err = rinfs_page_cache_release(identity.mount, entry);
             if (err != RINFS_OK)
-                (void)rinfs_page_cache_release_mapped_page(
+                (void)rinfs_page_cache_release_mapped_page_unscoped(
                     identity.mount, physical_address);
         }
     }
@@ -24882,17 +26282,17 @@ int rinfs_mmap_source_retain_page(RinFS_MmapSource* source,
                                   uint64_t reference_cookie,
                                   uint64_t page_index,
                                   uint64_t physical_address) {
+    RinFS_MmapSourceVolumeOperation operation = {0};
     int err;
     if (physical_address == 0u) return RINFS_ERR_NOENT;
-    err = rinfs_mmap_source_begin_operation(
-        source, reference_generation, reference_cookie);
+    err = rinfs_mmap_source_volume_operation_begin(
+        source, reference_generation, reference_cookie, &operation);
     if (err != RINFS_OK) return err;
     err = rinfs_mmap_source_retain_page_impl(
         source, expected_inode, reference_generation, reference_cookie,
         page_index, physical_address);
-    rinfs_mmap_source_end_operation(
-        source, reference_generation, reference_cookie);
-    return err;
+    return (int)rinfs_mmap_source_volume_operation_finish(
+        &operation, err, 0);
 }
 
 enum {
@@ -25034,15 +26434,17 @@ int rinfs_mmap_source_numa_migration_begin(
     uint64_t reference_generation, uint64_t reference_cookie,
     uint64_t page_index, uint64_t old_physical,
     uint32_t* mapping_count_out) {
-    int err = rinfs_mmap_source_begin_operation(
-        source, reference_generation, reference_cookie);
+    RinFS_MmapSourceVolumeOperation operation = {0};
+    int err = rinfs_mmap_source_volume_operation_begin(
+        source, reference_generation, reference_cookie, &operation);
     if (err != RINFS_OK) return err;
     err = rinfs_mmap_source_numa_migration_impl(
         source, expected_inode, reference_generation, reference_cookie,
         page_index, old_physical, 0u, RINFS_NUMA_MIGRATION_BEGIN, 0,
         mapping_count_out);
-    rinfs_mmap_source_end_operation(
-        source, reference_generation, reference_cookie);
+    err = (int)rinfs_mmap_source_volume_operation_finish(
+        &operation, err, 0);
+    if (err != RINFS_OK && mapping_count_out) *mapping_count_out = 0u;
     return err;
 }
 
@@ -25051,15 +26453,17 @@ int rinfs_mmap_source_numa_migration_query(
     uint64_t reference_generation, uint64_t reference_cookie,
     uint64_t page_index, uint64_t old_physical,
     uint32_t* mapping_count_out) {
-    int err = rinfs_mmap_source_begin_operation(
-        source, reference_generation, reference_cookie);
+    RinFS_MmapSourceVolumeOperation operation = {0};
+    int err = rinfs_mmap_source_volume_operation_begin(
+        source, reference_generation, reference_cookie, &operation);
     if (err != RINFS_OK) return err;
     err = rinfs_mmap_source_numa_migration_impl(
         source, expected_inode, reference_generation, reference_cookie,
         page_index, old_physical, 0u, RINFS_NUMA_MIGRATION_QUERY, 0,
         mapping_count_out);
-    rinfs_mmap_source_end_operation(
-        source, reference_generation, reference_cookie);
+    err = (int)rinfs_mmap_source_volume_operation_finish(
+        &operation, err, 0);
+    if (err != RINFS_OK && mapping_count_out) *mapping_count_out = 0u;
     return err;
 }
 
@@ -25070,15 +26474,15 @@ int rinfs_mmap_source_numa_migration_finish(
     uint64_t new_physical, int commit, int retire_old) {
     int operation = commit ? RINFS_NUMA_MIGRATION_COMMIT
                            : RINFS_NUMA_MIGRATION_ABORT;
-    int err = rinfs_mmap_source_begin_operation(
-        source, reference_generation, reference_cookie);
+    RinFS_MmapSourceVolumeOperation volume_operation = {0};
+    int err = rinfs_mmap_source_volume_operation_begin(
+        source, reference_generation, reference_cookie, &volume_operation);
     if (err != RINFS_OK) return err;
     err = rinfs_mmap_source_numa_migration_impl(
         source, expected_inode, reference_generation, reference_cookie,
         page_index, old_physical, new_physical, operation, retire_old, NULL);
-    rinfs_mmap_source_end_operation(
-        source, reference_generation, reference_cookie);
-    return err;
+    return (int)rinfs_mmap_source_volume_operation_finish(
+        &volume_operation, err, 0);
 }
 
 /* mmap-source reads use a synthetic RinFS_File protected by the mmap source's
@@ -25123,7 +26527,7 @@ static int64_t rinfs_mmap_source_read_impl(RinFS_MmapSource* source,
     }
 
     rinfs_memset(&file, 0, sizeof(file));
-    err = rinfs_inode_read(identity.mount, identity.inode_num, &file.inode);
+    err = rinfs_inode_read_internal(identity.mount, identity.inode_num, &file.inode);
     if (err != RINFS_OK ||
         file.inode.i_generation != identity.inode_generation ||
         (file.inode.i_mode >> 12u) != RINFS_FT_REG) {
@@ -25151,17 +26555,17 @@ int64_t rinfs_mmap_source_read(RinFS_MmapSource* source,
                                uint64_t reference_cookie,
                                uint64_t offset, void* output,
                                uint32_t size) {
+    RinFS_MmapSourceVolumeOperation operation = {0};
     int err;
     int64_t result;
-    err = rinfs_mmap_source_begin_operation(
-        source, reference_generation, reference_cookie);
+    err = rinfs_mmap_source_volume_operation_begin(
+        source, reference_generation, reference_cookie, &operation);
     if (err != RINFS_OK) return err;
     result = rinfs_mmap_source_read_impl(
         source, expected_inode, reference_generation, reference_cookie,
         offset, output, size);
-    rinfs_mmap_source_end_operation(
-        source, reference_generation, reference_cookie);
-    return result;
+    return rinfs_mmap_source_volume_operation_finish(
+        &operation, result, 0);
 }
 
 static int rinfs_mmap_source_size_impl(
@@ -25194,7 +26598,7 @@ static int rinfs_mmap_source_size_impl(
         return rinfs_content_unlock_status(
             RINFS_ERR_STALE, content_unlock_error);
     }
-    err = rinfs_inode_read(identity.mount, identity.inode_num, &inode);
+    err = rinfs_inode_read_internal(identity.mount, identity.inode_num, &inode);
     if (err == RINFS_OK &&
         (inode.i_generation != identity.inode_generation ||
          (inode.i_mode >> 12u) != RINFS_FT_REG))
@@ -25213,18 +26617,20 @@ int rinfs_mmap_source_size(RinFS_MmapSource* source,
                            uint64_t reference_generation,
                            uint64_t reference_cookie,
                            uint64_t* size_out) {
+    RinFS_MmapSourceVolumeOperation operation = {0};
     int result;
     if (size_out) *size_out = 0u;
     if (!source || !size_out || expected_inode == 0u)
         return RINFS_ERR_INVAL;
-    result = rinfs_mmap_source_begin_operation(
-        source, reference_generation, reference_cookie);
+    result = rinfs_mmap_source_volume_operation_begin(
+        source, reference_generation, reference_cookie, &operation);
     if (result != RINFS_OK) return result;
     result = rinfs_mmap_source_size_impl(
         source, expected_inode, reference_generation, reference_cookie,
         size_out);
-    rinfs_mmap_source_end_operation(
-        source, reference_generation, reference_cookie);
+    result = (int)rinfs_mmap_source_volume_operation_finish(
+        &operation, result, 0);
+    if (result != RINFS_OK) *size_out = 0u;
     return result;
 }
 
@@ -25266,7 +26672,7 @@ static int rinfs_mmap_source_sync_range_impl(RinFS_MmapSource* source,
         err = RINFS_ERR_STALE;
         goto sync_range_finish;
     }
-    err = rinfs_inode_read(identity.mount, identity.inode_num, &inode);
+    err = rinfs_inode_read_internal(identity.mount, identity.inode_num, &inode);
     if (err != RINFS_OK) goto sync_range_finish;
     if (inode.i_generation != identity.inode_generation ||
         (inode.i_mode >> 12u) != RINFS_FT_REG) {
@@ -25291,19 +26697,19 @@ int rinfs_mmap_source_sync_range(RinFS_MmapSource* source,
                                 uint64_t reference_cookie,
                                 uint64_t first_page,
                                 uint64_t page_count) {
+    RinFS_MmapSourceVolumeOperation operation = {0};
     int err;
     if (!source || expected_inode == 0u || page_count == 0u ||
         first_page > UINT64_MAX - page_count)
         return RINFS_ERR_INVAL;
-    err = rinfs_mmap_source_begin_operation(
-        source, reference_generation, reference_cookie);
+    err = rinfs_mmap_source_volume_operation_begin(
+        source, reference_generation, reference_cookie, &operation);
     if (err != RINFS_OK) return err;
     err = rinfs_mmap_source_sync_range_impl(
         source, expected_inode, reference_generation, reference_cookie,
         first_page, page_count);
-    rinfs_mmap_source_end_operation(
-        source, reference_generation, reference_cookie);
-    return err;
+    return (int)rinfs_mmap_source_volume_operation_finish(
+        &operation, err, 1);
 }
 
 static int rinfs_mmap_source_invalidate_range_impl(
@@ -25337,7 +26743,7 @@ static int rinfs_mmap_source_invalidate_range_impl(
         err = RINFS_ERR_STALE;
         goto invalidate_range_finish;
     }
-    err = rinfs_inode_read(identity.mount, identity.inode_num, &inode);
+    err = rinfs_inode_read_internal(identity.mount, identity.inode_num, &inode);
     if (err != RINFS_OK) goto invalidate_range_finish;
     if (inode.i_generation != identity.inode_generation ||
         (inode.i_mode >> 12u) != RINFS_FT_REG) {
@@ -25412,19 +26818,29 @@ int rinfs_mmap_source_invalidate_range(
     RinFS_MmapSource* source, uint64_t expected_inode,
     uint64_t reference_generation, uint64_t reference_cookie,
     uint64_t first_page, uint64_t page_count) {
+    RinFS_MmapSourceVolumeOperation operation = {0};
     int err;
     if (!source || expected_inode == 0u || page_count == 0u ||
         first_page > UINT64_MAX - page_count)
         return RINFS_ERR_INVAL;
-    err = rinfs_mmap_source_begin_operation(
-        source, reference_generation, reference_cookie);
+    err = rinfs_mmap_source_volume_operation_begin(
+        source, reference_generation, reference_cookie, &operation);
     if (err != RINFS_OK) return err;
     err = rinfs_mmap_source_invalidate_range_impl(
         source, expected_inode, reference_generation, reference_cookie,
         first_page, page_count);
-    rinfs_mmap_source_end_operation(
-        source, reference_generation, reference_cookie);
-    return err;
+    return (int)rinfs_mmap_source_volume_operation_finish(
+        &operation, err, 0);
+}
+
+static int64_t rinfs_mmap_source_release_scope_finish(
+    RinFS_VolumeOperationScope* volume_operation,
+    RinFS_MountOperationScope* mount_operation, int64_t operation_result) {
+    int64_t result = rinfs_volume_operation_scope_finish_mutation(
+        volume_operation, operation_result);
+    int mount_error = rinfs_mount_operation_scope_end(mount_operation);
+    return result == RINFS_OK && mount_error != RINFS_OK
+        ? mount_error : result;
 }
 
 int rinfs_mmap_source_release_ex(RinFS_MmapSource* source,
@@ -25433,6 +26849,7 @@ int rinfs_mmap_source_release_ex(RinFS_MmapSource* source,
                                 int* source_consumed_out) {
     RinFS_Mount* mount;
     RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
     uint64_t inode_num;
     uint64_t pin_token;
     uint32_t inode_generation;
@@ -25462,6 +26879,15 @@ int rinfs_mmap_source_release_ex(RinFS_MmapSource* source,
         }
         return err;
     }
+    err = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (err != RINFS_OK) {
+        if (!pin_released) {
+            rinfs_mmap_source_cancel_retire(
+                source, reference_generation, reference_cookie);
+        }
+        retire_result = rinfs_mount_operation_scope_end(&operation);
+        return retire_result == RINFS_OK ? err : retire_result;
+    }
     if (!pin_released) {
         err = rinfs_content_pin_release(
             mount, inode_num, inode_generation, pin_token, &reclaim,
@@ -25471,31 +26897,34 @@ int rinfs_mmap_source_release_ex(RinFS_MmapSource* source,
         if (err != RINFS_OK) {
             rinfs_mmap_source_cancel_retire(
                 source, reference_generation, reference_cookie);
-            retire_result = rinfs_mount_operation_scope_end(&operation);
-            return retire_result == RINFS_OK ? err : retire_result;
+            return (int)rinfs_mmap_source_release_scope_finish(
+                &volume_operation, &operation, err);
         }
         err = rinfs_mmap_source_mark_pin_released(
             source, reference_generation, reference_cookie);
         if (err != RINFS_OK) {
-            retire_result = rinfs_mount_operation_scope_end(&operation);
-            return retire_result == RINFS_OK ? err : retire_result;
+            return (int)rinfs_mmap_source_release_scope_finish(
+                &volume_operation, &operation, err);
         }
     } else {
         reclaim = 0;
     }
-    if (err == RINFS_OK && reclaim)
+    if (err == RINFS_OK && pin_released) {
         err = rinfs_reclaim_deferred_inode(
             mount, inode_num, inode_generation);
+        if (err == RINFS_ERR_PENDING || err == RINFS_ERR_STALE)
+            err = RINFS_OK;
+    }
     retire_result = rinfs_mmap_source_finish_retire(
         source, reference_generation, reference_cookie);
     if (retire_result != RINFS_OK) {
-        int scope_error = rinfs_mount_operation_scope_end(&operation);
-        return scope_error == RINFS_OK ? retire_result : scope_error;
+        return (int)rinfs_mmap_source_release_scope_finish(
+            &volume_operation, &operation, retire_result);
     }
     rinfs_free(source);
     *source_consumed_out = 1;
-    retire_result = rinfs_mount_operation_scope_end(&operation);
-    return retire_result == RINFS_OK ? err : retire_result;
+    return (int)rinfs_mmap_source_release_scope_finish(
+        &volume_operation, &operation, err);
 }
 
 int rinfs_mmap_source_release(RinFS_MmapSource* source,
@@ -25534,14 +26963,12 @@ static int rinfs_open_unscoped(
     if (!mount || !mount->mounted || !path || !file) return RINFS_ERR_INVAL;
 
     rinfs_memset(file, 0, sizeof(RinFS_File));
-    {
-        int reap_error = rinfs_delete_on_close_reap(mount);
-        if (reap_error != RINFS_OK) return reap_error;
+    uint64_t ino = 0u;
+    int err = rinfs_path_lookup_unscoped(mount, path, &ino, &file->inode);
+    if (err != RINFS_OK) {
+        rinfs_memset(file, 0, sizeof(RinFS_File));
+        return err;
     }
-
-    uint64_t ino;
-    int err = rinfs_path_lookup(mount, path, &ino, &file->inode);
-    if (err != RINFS_OK) return err;
     err = rinfs_close_ref_reserve(mount, ino, file->inode.i_generation,
                                   RINFS_CLOSE_REF_FILE, &close_generation,
                                   &close_mount_epoch);
@@ -25622,13 +27049,21 @@ static int rinfs_open_file_scope_finish_cached(
 int rinfs_open(RinFS_Mount* mount, const char* path, int flags,
                RinFS_File* file) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
     int error;
     if (!mount || !mount->mounted || !path || !file)
         return RINFS_ERR_INVAL;
     rinfs_memset(file, 0, sizeof(*file));
     error = rinfs_mount_operation_scope_begin(mount, &operation);
     if (error != RINFS_OK) return error;
-    error = rinfs_open_unscoped(mount, path, flags, file);
+    error = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (error != RINFS_OK)
+        return rinfs_open_file_scope_finish(&operation, error, file);
+    error = rinfs_delete_on_close_reap_unscoped(mount);
+    if (error == RINFS_OK)
+        error = rinfs_open_unscoped(mount, path, flags, file);
+    error = (int)rinfs_volume_operation_scope_finish_mutation(
+        &volume_operation, error);
     return rinfs_open_file_scope_finish(&operation, error, file);
 }
 
@@ -25642,13 +27077,9 @@ static int rinfs_open_ino_unscoped(
 
     if (!mount || !mount->mounted || !file) return RINFS_ERR_INVAL;
     rinfs_memset(file, 0, sizeof(RinFS_File));
-    if (!cached_only) {
-        err = rinfs_delete_on_close_reap(mount);
-        if (err != RINFS_OK) return err;
-    }
     err = cached_only
               ? rinfs_inode_read_cached_unscoped(mount, ino, &file->inode)
-              : rinfs_inode_read(mount, ino, &file->inode);
+              : rinfs_inode_read_internal(mount, ino, &file->inode);
     if (err != RINFS_OK) return err;
     err = rinfs_close_ref_reserve(mount, ino, file->inode.i_generation,
                                   RINFS_CLOSE_REF_FILE, &close_generation,
@@ -25675,24 +27106,39 @@ static int rinfs_open_ino_unscoped(
 int rinfs_open_ino(RinFS_Mount* mount, uint64_t ino, int flags,
                    RinFS_File* file) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
     int error;
     if (!mount || !mount->mounted || !file) return RINFS_ERR_INVAL;
     rinfs_memset(file, 0, sizeof(*file));
     error = rinfs_mount_operation_scope_begin(mount, &operation);
     if (error != RINFS_OK) return error;
-    error = rinfs_open_ino_unscoped(mount, ino, flags, file, 0);
+    error = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (error != RINFS_OK)
+        return rinfs_open_file_scope_finish(&operation, error, file);
+    error = rinfs_delete_on_close_reap_unscoped(mount);
+    if (error == RINFS_OK)
+        error = rinfs_open_ino_unscoped(mount, ino, flags, file, 0);
+    error = (int)rinfs_volume_operation_scope_finish_mutation(
+        &volume_operation, error);
     return rinfs_open_file_scope_finish(&operation, error, file);
 }
 
 int rinfs_open_ino_cached(RinFS_Mount* mount, uint64_t ino, int flags,
                           RinFS_File* file) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
     int error;
     if (!mount || !mount->mounted || !file) return RINFS_ERR_INVAL;
     rinfs_memset(file, 0, sizeof(*file));
     error = rinfs_mount_operation_scope_begin(mount, &operation);
     if (error != RINFS_OK) return error;
+    error = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (error != RINFS_OK)
+        return rinfs_open_file_scope_finish_cached(
+            &operation, error, file);
     error = rinfs_open_ino_unscoped(mount, ino, flags, file, 1);
+    error = (int)rinfs_volume_operation_scope_finish(
+        &volume_operation, error);
     return rinfs_open_file_scope_finish_cached(&operation, error, file);
 }
 
@@ -25713,10 +27159,12 @@ static int rinfs_close_core(RinFS_File* file) {
     if (file->content_reclaim_pending == 1 &&
         file->content_pin_active == 0) {
         int retry = rinfs_reclaim_deferred_inode(mount, ino, generation);
+        if (retry == RINFS_ERR_PENDING || retry == RINFS_ERR_STALE)
+            retry = RINFS_OK;
         if (retry != RINFS_OK) return retry;
         file->content_reclaim_pending = 0;
         file->in_use = 0;
-        return rinfs_delete_on_close_reap(mount);
+        return rinfs_delete_on_close_reap_unscoped(mount);
     }
     if (file->content_reclaim_pending != 0 ||
         file->content_pin_active != 1) return RINFS_ERR_CORRUPT;
@@ -25728,15 +27176,13 @@ static int rinfs_close_core(RinFS_File* file) {
     if (err != RINFS_OK) return err;
     /* The mount-wide open-reference ledger outlives a process and can finish
      * deferred pathname removal when the final process descriptor closes. */
-    delete_reap_error = rinfs_delete_on_close_reap(mount);
-    if (!reclaim) {
-        file->in_use = 0;
-        return delete_reap_error;
-    }
-    reclaim = rinfs_reclaim_deferred_inode(mount, ino, generation);
-    if (reclaim != RINFS_OK) {
+    delete_reap_error = rinfs_delete_on_close_reap_unscoped(mount);
+    err = rinfs_reclaim_deferred_inode(mount, ino, generation);
+    if (err == RINFS_ERR_PENDING || err == RINFS_ERR_STALE)
+        err = RINFS_OK;
+    if (err != RINFS_OK) {
         file->content_reclaim_pending = 1;
-        return reclaim;
+        return err;
     }
     file->in_use = 0;
     return delete_reap_error;
@@ -25827,15 +27273,82 @@ int rinfs_fsync(RinFS_File* file) {
      * committed a newer size/block map and content generation. */
     result = rinfs_sync(file->mount);
     if (result == RINFS_OK)
-        result = rinfs_inode_read(file->mount, file->inode_num,
-                                  &file->inode);
+    result = rinfs_inode_read(file->mount, file->inode_num, &file->inode);
     release_result = rinfs_close_ref_end_operation(&operation);
     return release_result == RINFS_OK ? result : release_result;
 }
 
-int rinfs_sync_file_range(RinFS_File* file, uint64_t offset,
-                          uint64_t length) {
+int rinfs_fdatasync(RinFS_File* file) {
     RinFS_CloseReferenceOperationLease operation;
+    RinFS_VolumeOperationScope volume_operation = {0};
+    RinFS_ContentLeaseNode* content_lease = NULL;
+    RinFS_Inode inode;
+    uint64_t content_lease_token = 0u;
+    uint64_t content_version;
+    int result;
+    int content_release_result;
+    int operation_release_result;
+
+    result = rinfs_file_operation_begin(file, &operation);
+    if (result != RINFS_OK) return result;
+    if (file->mount->readonly &&
+        rinfs_mount_sticky_readonly(file->mount)) {
+        operation_release_result = rinfs_close_ref_end_operation(&operation);
+        return operation_release_result == RINFS_OK
+            ? RINFS_OK : operation_release_result;
+    }
+    result = rinfs_volume_operation_scope_begin(
+        file->mount, &volume_operation);
+    if (result != RINFS_OK) goto fdatasync_finish;
+    if (file->inode_num == 0u || file->inode.i_generation == 0u) {
+        result = RINFS_ERR_STALE;
+        goto fdatasync_finish;
+    }
+
+    /* Content mutation holds the exclusive lease through inode publication
+     * and its metadata barrier. Hold a shared lease while flushing this
+     * generation's page-cache data and the device cache, so a concurrent
+     * write cannot move the durability boundary past the sync. */
+    result = rinfs_content_lease_acquire(
+        file->mount, file->inode_num, file->inode.i_generation, 0,
+        &content_lease, &content_lease_token);
+    if (result != RINFS_OK) goto fdatasync_finish;
+    result = rinfs_inode_read_internal(file->mount, file->inode_num, &inode);
+    if (result != RINFS_OK) goto fdatasync_release_content;
+    if (inode.i_generation != file->inode.i_generation) {
+        result = RINFS_ERR_STALE;
+        goto fdatasync_release_content;
+    }
+    if ((inode.i_mode >> 12u) != RINFS_FT_REG) {
+        result = RINFS_ERR_NOT_SUPPORTED;
+        goto fdatasync_release_content;
+    }
+
+    content_version = rinfs_mount_has_content_versions(file->mount)
+        ? rinfs_inode_content_version_raw(&inode) : 0u;
+    result = rinfs_page_cache_sync(
+        file->mount, file->inode_num, inode.i_generation, content_version,
+        0u, 0u, 0u);
+    if (result == RINFS_OK) result = disk_flush(file->mount);
+
+fdatasync_release_content:
+    content_release_result = rinfs_content_lease_release(
+        file->mount, file->inode_num, file->inode.i_generation,
+        content_lease_token, 0);
+    if (content_release_result != RINFS_OK)
+        result = content_release_result;
+fdatasync_finish:
+    result = (int)rinfs_volume_operation_scope_finish(
+        &volume_operation, result);
+    operation_release_result = rinfs_close_ref_end_operation(&operation);
+    return operation_release_result == RINFS_OK
+        ? result : operation_release_result;
+}
+
+int rinfs_sync_file_range(RinFS_File* file, uint64_t offset,
+                          uint64_t length, uint32_t flags) {
+    RinFS_CloseReferenceOperationLease operation;
+    RinFS_VolumeOperationScope volume_operation = {0};
     RinFS_ContentLeaseNode* content_lease = NULL;
     RinFS_Inode inode;
     uint64_t content_lease_token = 0u;
@@ -25845,10 +27358,15 @@ int rinfs_sync_file_range(RinFS_File* file, uint64_t offset,
     int content_release_result;
     int operation_release_result;
 
+    if ((flags & ~RINFS_SYNC_FILE_RANGE_KNOWN_FLAGS) != 0u)
+        return RINFS_ERR_INVAL;
     if (length != 0u && offset > UINT64_MAX - length)
         return RINFS_ERR_OVERFLOW;
     result = rinfs_file_operation_begin(file, &operation);
     if (result != RINFS_OK) return result;
+    result = rinfs_volume_operation_scope_begin(
+        file->mount, &volume_operation);
+    if (result != RINFS_OK) goto sync_file_range_finish;
     if (file->inode_num == 0u || file->inode.i_generation == 0u) {
         result = RINFS_ERR_STALE;
         goto sync_file_range_finish;
@@ -25861,7 +27379,7 @@ int rinfs_sync_file_range(RinFS_File* file, uint64_t offset,
         file->mount, file->inode_num, file->inode.i_generation, 0,
         &content_lease, &content_lease_token);
     if (result != RINFS_OK) goto sync_file_range_finish;
-    result = rinfs_inode_read(file->mount, file->inode_num, &inode);
+    result = rinfs_inode_read_internal(file->mount, file->inode_num, &inode);
     if (result != RINFS_OK) goto sync_file_range_release_content;
     if (inode.i_generation != file->inode.i_generation ||
         (inode.i_mode >> 12u) != RINFS_FT_REG) {
@@ -25874,18 +27392,45 @@ int rinfs_sync_file_range(RinFS_File* file, uint64_t offset,
         uint64_t range_end = offset + length;
         page_end = range_end / RINFS_PAGE_CACHE_PAGE_SIZE;
         if (range_end % RINFS_PAGE_CACHE_PAGE_SIZE != 0u) ++page_end;
+    } else if (offset >= inode.i_size) {
+        /* A zero-length range ends at EOF; an offset at or beyond EOF is
+         * empty and must not be treated as the cache owner's unbounded end. */
+        result = RINFS_OK;
+        goto sync_file_range_release_content;
+    } else {
+        page_end = inode.i_size / RINFS_PAGE_CACHE_PAGE_SIZE;
+        if (inode.i_size % RINFS_PAGE_CACHE_PAGE_SIZE != 0u) ++page_end;
     }
-    result = rinfs_page_cache_sync(
-        file->mount, file->inode_num, inode.i_generation,
-        rinfs_mount_has_content_versions(file->mount)
-            ? rinfs_inode_content_version_raw(&inode) : 0u,
-        first_page, page_end, 0u);
+    {
+        uint64_t content_version = rinfs_mount_has_content_versions(file->mount)
+            ? rinfs_inode_content_version_raw(&inode) : 0u;
+        if ((flags & RINFS_SYNC_FILE_RANGE_WAIT_BEFORE) != 0u) {
+            result = rinfs_page_cache_wait(
+                file->mount, file->inode_num, inode.i_generation,
+                content_version, first_page, page_end);
+            if (result != RINFS_OK)
+                goto sync_file_range_release_content;
+        }
+        if ((flags & RINFS_SYNC_FILE_RANGE_WRITE) != 0u) {
+            /* The cache owner completes the selected data writeback before
+             * returning, so WAIT_AFTER is also satisfied for this backend. */
+            result = rinfs_page_cache_sync(
+                file->mount, file->inode_num, inode.i_generation,
+                content_version, first_page, page_end, 0u);
+        } else {
+            result = RINFS_OK;
+        }
+    }
 sync_file_range_release_content:
     content_release_result = rinfs_content_lease_release(
         file->mount, file->inode_num, file->inode.i_generation,
         content_lease_token, 0);
     if (content_release_result != RINFS_OK) result = content_release_result;
 sync_file_range_finish:
+    result = (int)((flags & RINFS_SYNC_FILE_RANGE_WRITE) != 0u
+        ? rinfs_volume_operation_scope_finish_mutation(
+            &volume_operation, result)
+        : rinfs_volume_operation_scope_finish(&volume_operation, result));
     operation_release_result = rinfs_close_ref_end_operation(&operation);
     return operation_release_result == RINFS_OK
         ? result : operation_release_result;
@@ -25899,7 +27444,7 @@ int rinfs_truncate(RinFS_File* file, uint64_t size) {
 
     result = rinfs_truncate_ino(file->mount, file->inode_num, size);
     if (result == RINFS_OK)
-        result = rinfs_inode_read(file->mount, file->inode_num,
+        result = rinfs_inode_read_internal(file->mount, file->inode_num,
                                   &file->inode);
     if (result != RINFS_OK) {
         release_result = rinfs_close_ref_end_operation(&operation);
@@ -26149,7 +27694,7 @@ static int64_t rinfs_read_unleased(
         } else if (block_off == 0u && chunk == block_size) {
             /* rinfs_block_read zeroes the exact destination before invoking
              * the backend, retaining the short-backend safety contract. */
-            err = rinfs_block_read(mount, phys_block, dst);
+            err = rinfs_block_read_internal(mount, phys_block, dst);
             if (err != RINFS_OK) {
                 if (block_buf) rinfs_free(block_buf);
                 return bytes_read > 0 ? (int64_t)bytes_read : err;
@@ -26162,7 +27707,7 @@ static int64_t rinfs_read_unleased(
                         ? (int64_t)bytes_read : RINFS_ERR_NOMEM;
                 }
             }
-            err = rinfs_block_read(mount, phys_block, block_buf);
+            err = rinfs_block_read_internal(mount, phys_block, block_buf);
             if (err != RINFS_OK) {
                 rinfs_free(block_buf);
                 return bytes_read > 0 ? (int64_t)bytes_read : err;
@@ -26188,18 +27733,18 @@ static int64_t rinfs_read_unleased(
             candidate.i_atime = now;
             rinfs_inode_time_metadata_mark(&candidate,
                                            RINFS_INODE_TIME_ACCESS);
-            int atime_err = rinfs_inode_write_internal(
+            int atime_err = rinfs_inode_write_tracked(
                 mount, file->inode_num, &candidate, 3);
             if (atime_err == RINFS_OK) {
                 file->inode = candidate;
                 uint64_t position = file->position;
                 RinFS_Inode latest;
-                atime_err = rinfs_inode_read(mount, file->inode_num, &latest);
+                atime_err = rinfs_inode_read_internal(mount, file->inode_num, &latest);
                 if (atime_err == RINFS_OK) file->inode = latest;
                 file->position = position;
             }
             if (atime_err == RINFS_OK && require_sync) {
-                atime_err = rinfs_sync(mount);
+                atime_err = rinfs_sync_internal(mount);
             }
             if (atime_err != RINFS_OK && require_sync) {
                 file->position = initial_position;
@@ -26227,7 +27772,7 @@ static int64_t rinfs_read_core(
     /* Never traverse a handle's stale block map.  The generation-bound
      * reader lease keeps truncate, unlink/reclaim and inode reuse from
      * detaching or reusing blocks until the traversal has completed. */
-    err = rinfs_inode_read(mount, file->inode_num, &observed);
+    err = rinfs_inode_read_internal(mount, file->inode_num, &observed);
     if (err != RINFS_OK) return rinfs_content_unlock_status((err), content_unlock_error);
     if (file->content_pin_active &&
         observed.i_generation != file->content_pin_generation) {
@@ -26237,7 +27782,7 @@ static int64_t rinfs_read_core(
         mount, file->inode_num, observed.i_generation, 0,
         &lease, &lease_token);
     if (err != RINFS_OK) return rinfs_content_unlock_status((err), content_unlock_error);
-    err = rinfs_inode_read(mount, file->inode_num, &file->inode);
+    err = rinfs_inode_read_internal(mount, file->inode_num, &file->inode);
     if (err != RINFS_OK || file->inode.i_generation != observed.i_generation) {
         rinfs_keep_first_error(&content_unlock_error, rinfs_content_lease_release(mount, file->inode_num,
                                     observed.i_generation, lease_token, 0));
@@ -26260,6 +27805,7 @@ int64_t rinfs_read_advised_range(
     RinFS_File* file, void* buf, uint64_t size, uint8_t advice,
     uint64_t readahead_end, int readahead_end_valid) {
     RinFS_CloseReferenceOperationLease operation;
+    RinFS_VolumeOperationScope volume_operation = {0};
     int64_t result;
     int release_result;
     if (!file || !buf || advice > RINFS_READ_ADVICE_NOREUSE ||
@@ -26267,8 +27813,16 @@ int64_t rinfs_read_advised_range(
         return RINFS_ERR_INVAL;
     result = rinfs_file_operation_begin(file, &operation);
     if (result != RINFS_OK) return result;
+    result = rinfs_volume_operation_scope_begin(
+        file->mount, &volume_operation);
+    if (result != RINFS_OK) {
+        release_result = rinfs_close_ref_end_operation(&operation);
+        return release_result == RINFS_OK ? result : release_result;
+    }
     result = rinfs_read_core(
         file, buf, size, advice, readahead_end, readahead_end_valid);
+    result = rinfs_volume_operation_scope_finish(
+        &volume_operation, result);
     release_result = rinfs_close_ref_end_operation(&operation);
     return release_result == RINFS_OK ? result : release_result;
 }
@@ -26395,10 +27949,10 @@ int64_t rinfs_tell(RinFS_File* file) {
 /* Stat (get file info) */
 static int rinfs_stat_unscoped(RinFS_Mount* mount, const char* path,
                                RinFS_Inode* inode) {
-    uint64_t ino;
+    uint64_t ino = 0u;
     int gate_error = rinfs_restore_operation_gate_check(mount);
     if (gate_error != RINFS_OK) return gate_error;
-    return rinfs_path_lookup(mount, path, &ino, inode);
+    return rinfs_path_lookup_unscoped(mount, path, &ino, inode);
 }
 
 /* ═══════════════════════════════════════════════════════════════
@@ -26408,7 +27962,7 @@ static int rinfs_stat_unscoped(RinFS_Mount* mount, const char* path,
 /* Allocate a new block for file/directory and update inode */
 static int rinfs_rollback_allocated_block(RinFS_Mount* mount,
                                           uint64_t block) {
-    int error = rinfs_block_free(mount, block);
+    int error = rinfs_block_free_internal(mount, block);
     if (error != RINFS_OK) rinfs_mount_force_readonly(mount);
     return error;
 }
@@ -26432,7 +27986,7 @@ static int alloc_file_block_recorded(
     if (err != RINFS_OK) return err;
     if (*phys_block != 0) return RINFS_OK;
 
-    err = rinfs_block_alloc(mount, phys_block);
+    err = rinfs_block_alloc_internal(mount, phys_block);
     if (err != RINFS_OK) return err;
     uint64_t allocated_data_block = *phys_block;
     allocated_blocks[allocated_count++] = allocated_data_block;
@@ -26496,7 +28050,7 @@ static int alloc_file_block_recorded(
         first_missing = 0;
     } else {
         for (uint32_t level = 0; level + 1 < depth; level++) {
-            err = rinfs_block_read(mount, current, pointers);
+            err = rinfs_block_read_internal(mount, current, pointers);
             if (err != RINFS_OK) goto fail_data;
             uint64_t child = pointers[indices[level]];
             if (child == 0) {
@@ -26515,7 +28069,7 @@ static int alloc_file_block_recorded(
 
     if (first_missing == depth) {
         /* The pointer path already exists; publish only the new data block. */
-        err = rinfs_block_read(mount, current, pointers);
+        err = rinfs_block_read_internal(mount, current, pointers);
         if (err != RINFS_OK) goto fail_data;
         if (pointers[indices[depth - 1]] != 0) {
             err = RINFS_ERR_CORRUPT;
@@ -26535,7 +28089,7 @@ static int alloc_file_block_recorded(
 
     uint64_t new_nodes[3] = {0, 0, 0};
     for (uint32_t level = first_missing; level < depth; level++) {
-        err = rinfs_block_alloc(mount, &new_nodes[level]);
+        err = rinfs_block_alloc_internal(mount, &new_nodes[level]);
         if (err != RINFS_OK) goto fail_nodes;
         allocated_blocks[allocated_count++] = new_nodes[level];
     }
@@ -26554,7 +28108,7 @@ static int alloc_file_block_recorded(
         else if (depth == 2) inode->i_indirect2 = new_nodes[0];
         else inode->i_indirect3 = new_nodes[0];
     } else {
-        err = rinfs_block_read(mount, existing_parent, pointers);
+        err = rinfs_block_read_internal(mount, existing_parent, pointers);
         if (err != RINFS_OK) goto fail_nodes;
         if (pointers[existing_parent_index] != 0) {
             err = RINFS_ERR_CORRUPT;
@@ -26657,7 +28211,7 @@ static int rinfs_preallocate_inspect_path(
             err = RINFS_ERR_CORRUPT;
             goto out;
         }
-        err = rinfs_block_read(mount, current, pointers);
+        err = rinfs_block_read_internal(mount, current, pointers);
         if (err != RINFS_OK) goto out;
         uint64_t child = pointers[indices[level]];
         if (child == 0u) {
@@ -26783,7 +28337,7 @@ static int rinfs_preallocate_snapshot_block(
     if (rinfs_preallocate_find_snapshot(journal, block)) return RINFS_OK;
     contents = (uint8_t*)rinfs_malloc(mount->sb.s_block_size);
     if (!contents) return RINFS_ERR_NOMEM;
-    err = rinfs_block_read(mount, block, contents);
+    err = rinfs_block_read_internal(mount, block, contents);
     if (err == RINFS_OK)
         err = rinfs_preallocate_add_snapshot(journal, block, contents);
     if (err != RINFS_OK) rinfs_free(contents);
@@ -26811,7 +28365,7 @@ static int rinfs_preallocate_release_retired(
         for (uint32_t index = 0u; index < batch->count; ++index) {
             int err = batch->data_blocks[index]
                 ? rinfs_block_free_data(mount, batch->blocks[index])
-                : rinfs_block_free(mount, batch->blocks[index]);
+                : rinfs_block_free_internal(mount, batch->blocks[index]);
             if (err != RINFS_OK) {
                 rinfs_mount_force_readonly(mount);
                 return err;
@@ -26865,7 +28419,7 @@ static int rinfs_preallocate_rollback(
     for (RinFS_PreallocateAllocationBatch* current = journal->allocations;
          current; current = current->next) {
         for (uint32_t index = current->count; index-- > 0u;) {
-            err = rinfs_block_free(mount, current->blocks[index]);
+            err = rinfs_block_free_internal(mount, current->blocks[index]);
             if (err != RINFS_OK) goto failed;
         }
     }
@@ -26943,7 +28497,7 @@ static int rinfs_fallocate_detach_data_block(
         tree_blocks[level] = current;
         err = rinfs_preallocate_snapshot_block(mount, journal, current);
         if (err != RINFS_OK) goto out;
-        err = rinfs_block_read(mount, current, pointers);
+        err = rinfs_block_read_internal(mount, current, pointers);
         if (err != RINFS_OK) goto out;
         child = pointers[indices[level]];
         if (child == 0u) {
@@ -26986,7 +28540,7 @@ static int rinfs_fallocate_detach_data_block(
             break;
         }
 
-        err = rinfs_block_read(mount, tree_blocks[level - 1u], pointers);
+        err = rinfs_block_read_internal(mount, tree_blocks[level - 1u], pointers);
         if (err != RINFS_OK) goto out;
         if (pointers[indices[level - 1u]] != tree_blocks[level]) {
             err = RINFS_ERR_CORRUPT;
@@ -27035,7 +28589,7 @@ static int rinfs_release_indirect_tree(RinFS_Mount* mount, uint64_t tree_block,
         return RINFS_ERR_NOMEM;
     }
 
-    int err = rinfs_block_read(mount, tree_block, original);
+    int err = rinfs_block_read_internal(mount, tree_block, original);
     if (err != RINFS_OK) {
         rinfs_free(updated);
         rinfs_free(original);
@@ -27090,7 +28644,7 @@ static int rinfs_release_indirect_tree(RinFS_Mount* mount, uint64_t tree_block,
             if (original[i] != 0 && updated[i] == 0) {
                 err = depth == 1u && discard_payload
                     ? rinfs_block_free_data(mount, original[i])
-                    : rinfs_block_free(mount, original[i]);
+                    : rinfs_block_free_internal(mount, original[i]);
                 if (err != RINFS_OK) goto out;
             }
         }
@@ -27114,7 +28668,7 @@ static int rinfs_count_indirect_tree(RinFS_Mount* mount, uint64_t tree_block,
     uint64_t* pointers = (uint64_t*)rinfs_malloc(block_size);
     if (!pointers) return RINFS_ERR_NOMEM;
 
-    int err = rinfs_block_read(mount, tree_block, pointers);
+    int err = rinfs_block_read_internal(mount, tree_block, pointers);
     if (err != RINFS_OK) {
         rinfs_free(pointers);
         return err;
@@ -27202,14 +28756,14 @@ static int rinfs_inode_release_from(RinFS_Mount* mount, uint64_t ino,
                 return RINFS_ERR_IO;
             {
                 RinFS_Inode verify;
-                if (rinfs_inode_read(mount, ino, &verify) != RINFS_OK ||
+                if (rinfs_inode_read_internal(mount, ino, &verify) != RINFS_OK ||
                     verify.i_xattr_block != 0u ||
                     rinfs_memcmp(verify.i_block, inode->i_block,
                                  sizeof(verify.i_block)) != 0)
                     return RINFS_ERR_IO;
             }
             return detached_xattr == 0u ? RINFS_OK
-                                        : rinfs_block_free(mount, detached_xattr);
+                                        : rinfs_block_free_internal(mount, detached_xattr);
         }
         return RINFS_OK;
     }
@@ -27273,7 +28827,7 @@ static int rinfs_inode_release_from(RinFS_Mount* mount, uint64_t ino,
     if (err != RINFS_OK) return err;
     {
         RinFS_Inode verify;
-        err = rinfs_inode_read(mount, ino, &verify);
+        err = rinfs_inode_read_internal(mount, ino, &verify);
         if (err != RINFS_OK ||
             verify.i_generation != inode->i_generation ||
             verify.i_size != inode->i_size ||
@@ -27291,18 +28845,18 @@ static int rinfs_inode_release_from(RinFS_Mount* mount, uint64_t ino,
         if (detached_direct[i] != 0) {
             err = discard_payload
                 ? rinfs_block_free_data(mount, detached_direct[i])
-                : rinfs_block_free(mount, detached_direct[i]);
+                : rinfs_block_free_internal(mount, detached_direct[i]);
             if (err != RINFS_OK) return err;
         }
     }
     for (uint32_t level = 0; level < 3; level++) {
         if (detached_roots[level] != 0) {
-            err = rinfs_block_free(mount, detached_roots[level]);
+            err = rinfs_block_free_internal(mount, detached_roots[level]);
             if (err != RINFS_OK) return err;
         }
     }
     if (detached_xattr != 0u) {
-        err = rinfs_block_free(mount, detached_xattr);
+        err = rinfs_block_free_internal(mount, detached_xattr);
         if (err != RINFS_OK) return err;
     }
     return RINFS_OK;
@@ -27314,23 +28868,42 @@ static int rinfs_reclaim_deferred_inode(RinFS_Mount* mount, uint64_t ino,
     RinFS_ContentLeaseNode* lease = NULL;
     uint64_t lease_token = 0u;
     RinFS_Inode inode;
+    int has_live_owners = 0;
+    int stale_lifetime = 0;
     int err;
     if (!mount || !mount->mounted) return rinfs_content_unlock_status((RINFS_ERR_INVAL), content_unlock_error);
+    err = rinfs_volume_inode_has_live_owners(
+        mount, ino, inode_generation, &has_live_owners);
+    if (err != RINFS_OK) return err;
+    if (has_live_owners) return RINFS_ERR_PENDING;
     err = rinfs_content_lease_acquire(mount, ino, inode_generation, 1,
                                       &lease, &lease_token);
     if (err != RINFS_OK) return rinfs_content_unlock_status((err), content_unlock_error);
-    err = rinfs_inode_read(mount, ino, &inode);
-    if (err == RINFS_OK && inode.i_generation != inode_generation)
-        err = RINFS_ERR_STALE;
-    if (err == RINFS_OK && inode.i_links != 0u)
-        err = RINFS_ERR_STALE;
-    if (err == RINFS_OK) {
+    err = rinfs_inode_read_internal(mount, ino, &inode);
+    if (err == RINFS_ERR_NOENT) {
+        stale_lifetime = 1;
+        err = RINFS_OK;
+    }
+    if (err == RINFS_OK && !stale_lifetime &&
+        inode.i_generation != inode_generation)
+        stale_lifetime = 1;
+    if (err == RINFS_OK && !stale_lifetime &&
+        inode.i_generation == inode_generation &&
+        inode.i_links != 0u)
+        stale_lifetime = 1;
+    if (err == RINFS_OK && stale_lifetime) {
+        int clear_error = rinfs_content_delete_clear(
+            mount, ino, inode_generation, lease_token);
+        if (clear_error != RINFS_OK && clear_error != RINFS_ERR_STALE)
+            err = clear_error;
+    }
+    if (err == RINFS_OK && !stale_lifetime) {
         inode.i_size = 0u;
         err = rinfs_inode_release_from(mount, ino, &inode, 0u, 1);
     }
-    if (err == RINFS_OK)
+    if (err == RINFS_OK && !stale_lifetime)
         err = rinfs_inode_free_under_lease(mount, ino, inode_generation);
-    if (err == RINFS_OK)
+    if (err == RINFS_OK && !stale_lifetime)
         rinfs_keep_first_error(&content_unlock_error, rinfs_content_delete_clear(mount, ino, inode_generation,
                                    lease_token));
     rinfs_keep_first_error(&content_unlock_error, rinfs_content_lease_release(mount, ino, inode_generation, lease_token, 1));
@@ -27347,9 +28920,9 @@ static int rinfs_inode_metadata_commit(RinFS_Mount* mount, uint64_t ino,
     int err;
     if (!mount || !inode) return RINFS_ERR_INVAL;
     rinfs_touch_changed(inode);
-    err = rinfs_inode_write(mount, ino, inode);
+    err = rinfs_inode_write_internal(mount, ino, inode);
     if (err == RINFS_OK) err = disk_flush(mount);
-    if (err == RINFS_OK) err = rinfs_inode_read(mount, ino, &verify);
+    if (err == RINFS_OK) err = rinfs_inode_read_internal(mount, ino, &verify);
     if (err == RINFS_OK &&
         (verify.i_generation != inode->i_generation ||
          verify.i_links != inode->i_links ||
@@ -27460,7 +29033,7 @@ static int dir_add_entry_internal(RinFS_Mount* mount, uint64_t dir_ino,
             continue;
         }
         
-        err = rinfs_block_read(mount, phys_block, block);
+        err = rinfs_block_read_internal(mount, phys_block, block);
         if (err != RINFS_OK) {
             rinfs_free(block);
             rinfs_keep_first_error(&content_unlock_error, rinfs_content_mutation_end(&mutation));
@@ -27609,7 +29182,7 @@ static int dir_add_entry(RinFS_Mount* mount, uint64_t dir_ino,
                          const char* name, uint64_t child_ino,
                          uint8_t file_type) {
     uint64_t existing_ino;
-    int result = rinfs_lookup(mount, dir_ino, name, &existing_ino);
+    int result = rinfs_lookup_unscoped(mount, dir_ino, name, &existing_ino);
     if (result == RINFS_OK) return RINFS_ERR_EXIST;
     if (result != RINFS_ERR_NOENT) return result;
     return dir_add_entry_internal(mount, dir_ino, name, child_ino,
@@ -27708,7 +29281,10 @@ static uint32_t rinfs_inherited_gid(const RinFS_Inode* parent_inode,
 
 static uint16_t rinfs_inherited_directory_mode(
     const RinFS_Inode* parent_inode, uint16_t requested_mode) {
-    uint16_t mode = (uint16_t)(requested_mode & 0777u);
+    /* Preserve the requested sticky bit.  It controls deletion semantics for
+     * shared directories such as /tmp; setgid remains inherited from the
+     * parent so callers cannot override the directory's group policy. */
+    uint16_t mode = (uint16_t)(requested_mode & 01777u);
     if (parent_inode && (parent_inode->i_mode & 02000u) != 0u)
         mode |= 02000u;
     return mode;
@@ -27746,12 +29322,12 @@ static int rinfs_createat_owned_unscoped(RinFS_Mount* mount,
         (name_length == 2u && name[0] == '.' && name[1] == '.')) {
         return RINFS_ERR_INVAL;
     }
-    err = rinfs_inode_read(mount, parent_ino, &parent_inode);
+    err = rinfs_inode_read_internal(mount, parent_ino, &parent_inode);
     if (err != RINFS_OK) return err;
     if ((parent_inode.i_mode >> 12) != RINFS_FT_DIR) return RINFS_ERR_NOTDIR;
     if ((parent_inode.i_flags & (RINFS_IFLG_IMMUT | RINFS_IFLG_APPEND)) != 0)
         return RINFS_ERR_INVAL;
-    err = rinfs_lookup(mount, parent_ino, name, &existing_ino);
+    err = rinfs_lookup_unscoped(mount, parent_ino, name, &existing_ino);
     if (err == RINFS_OK) return RINFS_ERR_EXIST;
     if (err != RINFS_ERR_NOENT) return err;
 
@@ -27761,11 +29337,11 @@ static int rinfs_createat_owned_unscoped(RinFS_Mount* mount,
         err = rinfs_enable_operation_owner_tokens(mount);
         if (err != RINFS_OK) return err;
     }
-    err = rinfs_inode_alloc(mount, &new_ino);
+    err = rinfs_inode_alloc_internal(mount, &new_ino);
     if (err != RINFS_OK) return err;
     err = rinfs_prepare_new_inode(mount, new_ino, &inode);
     if (err != RINFS_OK) {
-        int cleanup_error = rinfs_inode_free(mount, new_ino);
+        int cleanup_error = rinfs_inode_free_internal(mount, new_ino);
         if (cleanup_error != RINFS_OK) {
             rinfs_mount_force_readonly(mount);
             return cleanup_error;
@@ -27786,7 +29362,7 @@ static int rinfs_createat_owned_unscoped(RinFS_Mount* mount,
         err = rinfs_inode_set_operation_owner_token(
             mount, &inode, operation_token);
         if (err != RINFS_OK) {
-            int cleanup_error = rinfs_inode_free(mount, new_ino);
+            int cleanup_error = rinfs_inode_free_internal(mount, new_ino);
             if (cleanup_error != RINFS_OK) {
                 rinfs_mount_force_readonly(mount);
                 return cleanup_error;
@@ -27835,13 +29411,13 @@ static int rinfs_mknodat_owned_unscoped(
         (name_length == 2u && name[0] == '.' && name[1] == '.'))
         return RINFS_ERR_INVAL;
 
-    err = rinfs_inode_read(mount, parent_ino, &parent_inode);
+    err = rinfs_inode_read_internal(mount, parent_ino, &parent_inode);
     if (err != RINFS_OK) return err;
     if ((parent_inode.i_mode >> 12u) != RINFS_FT_DIR)
         return RINFS_ERR_NOTDIR;
     if ((parent_inode.i_flags & (RINFS_IFLG_IMMUT | RINFS_IFLG_APPEND)) != 0u)
         return RINFS_ERR_INVAL;
-    err = rinfs_lookup(mount, parent_ino, name, &existing_ino);
+    err = rinfs_lookup_unscoped(mount, parent_ino, name, &existing_ino);
     if (err == RINFS_OK) return RINFS_ERR_EXIST;
     if (err != RINFS_ERR_NOENT) return err;
 
@@ -27854,11 +29430,11 @@ static int rinfs_mknodat_owned_unscoped(
     }
     err = rinfs_enable_content_versions(mount);
     if (err != RINFS_OK) return err;
-    err = rinfs_inode_alloc(mount, &new_ino);
+    err = rinfs_inode_alloc_internal(mount, &new_ino);
     if (err != RINFS_OK) return err;
     err = rinfs_prepare_new_inode(mount, new_ino, &inode);
     if (err != RINFS_OK) {
-        int cleanup_error = rinfs_inode_free(mount, new_ino);
+        int cleanup_error = rinfs_inode_free_internal(mount, new_ino);
         if (cleanup_error != RINFS_OK) {
             rinfs_mount_force_readonly(mount);
             return cleanup_error;
@@ -27898,7 +29474,7 @@ static int rinfs_create_tmpfile_owned_unscoped(
         return RINFS_ERR_INVAL;
     err = rinfs_mount_prepare_write(mount);
     if (err != RINFS_OK) return err;
-    err = rinfs_inode_read(mount, parent_ino, &parent_inode);
+    err = rinfs_inode_read_internal(mount, parent_ino, &parent_inode);
     if (err != RINFS_OK) return err;
     if ((parent_inode.i_mode >> 12u) != RINFS_FT_DIR)
         return RINFS_ERR_NOTDIR;
@@ -27908,11 +29484,11 @@ static int rinfs_create_tmpfile_owned_unscoped(
     err = rinfs_enable_content_versions(mount);
     if (err != RINFS_OK) return err;
 
-    err = rinfs_inode_alloc(mount, &new_ino);
+    err = rinfs_inode_alloc_internal(mount, &new_ino);
     if (err != RINFS_OK) return err;
     err = rinfs_prepare_new_inode(mount, new_ino, &inode);
     if (err != RINFS_OK) {
-        int cleanup_error = rinfs_inode_free(mount, new_ino);
+        int cleanup_error = rinfs_inode_free_internal(mount, new_ino);
         if (cleanup_error != RINFS_OK) {
             rinfs_mount_force_readonly(mount);
             return cleanup_error;
@@ -27946,6 +29522,21 @@ static int rinfs_create_tmpfile_owned_unscoped(
         if (file->in_use == 1u && file->content_pin_active == 1u)
             marked_for_reclaim = rinfs_content_delete_mark(
                 mount, new_ino, file->content_pin_generation);
+        if (marked_for_reclaim < 0) {
+            rinfs_mount_force_readonly(mount);
+            if (file->in_use == 1u) {
+                int consumed = 0;
+                int retryable = 0;
+                int close_error = rinfs_close_with_disposition(
+                    file, &consumed, &retryable);
+                if (!consumed)
+                    return close_error != RINFS_OK
+                        ? close_error
+                        : (retryable ? RINFS_ERR_PENDING
+                                     : RINFS_ERR_CORRUPT);
+            }
+            return marked_for_reclaim;
+        }
         if (file->in_use == 1u) {
             int consumed = 0;
             int retryable = 0;
@@ -27966,8 +29557,22 @@ static int rinfs_create_tmpfile_owned_unscoped(
         }
         return err;
     }
-    if (!rinfs_content_delete_mark(mount, new_ino,
-                                  file->content_pin_generation)) {
+    int marked_for_reclaim = rinfs_content_delete_mark(
+        mount, new_ino, file->content_pin_generation);
+    if (marked_for_reclaim < 0) {
+        rinfs_mount_force_readonly(mount);
+        int consumed = 0;
+        int retryable = 0;
+        int close_error = rinfs_close_with_disposition(
+            file, &consumed, &retryable);
+        if (!consumed)
+            return close_error != RINFS_OK
+                ? close_error
+                : (retryable ? RINFS_ERR_PENDING : RINFS_ERR_CORRUPT);
+        if (close_error != RINFS_OK) return close_error;
+        return marked_for_reclaim;
+    }
+    if (!marked_for_reclaim) {
         int consumed = 0;
         int retryable = 0;
         int close_error = rinfs_close_with_disposition(
@@ -27994,6 +29599,7 @@ static int rinfs_create_owned_unscoped(
     char parent_path[RINFS_PATH_MAX];
     char name[RINFS_NAME_MAX + 1];
     uint64_t parent_ino;
+    RinFS_QuotaOperation quota_operation = {0};
     int path_len = 0;
     int last_slash = -1;
     int err;
@@ -28023,9 +29629,16 @@ static int rinfs_create_owned_unscoped(
         parent_path[last_slash] = '\0';
         rinfs_strcpy(name, path + last_slash + 1);
     }
-    err = rinfs_path_lookup(mount, parent_path, &parent_ino, NULL);
+    err = rinfs_quota_operation_lock(mount, &quota_operation);
     if (err != RINFS_OK) return err;
-    return rinfs_createat_owned(mount, parent_ino, name, mode, uid, gid, NULL);
+    err = rinfs_path_lookup_unscoped(mount, parent_path, &parent_ino, NULL);
+    if (err == RINFS_OK)
+        err = rinfs_quota_create_reserve_locked(
+            mount, parent_ino, uid, gid, name, 0u, &quota_operation);
+    if (err == RINFS_OK)
+        err = rinfs_createat_owned_unscoped(
+            mount, parent_ino, name, mode, uid, gid, NULL, NULL, NULL);
+    return rinfs_quota_operation_end(&quota_operation, err);
 }
 
 int rinfs_create_owned(RinFS_Mount* mount, const char* path, uint16_t mode,
@@ -28077,7 +29690,7 @@ static int rinfs_mkdirat_owned_unscoped(
             return RINFS_ERR_INVAL;
         }
     }
-    err = rinfs_inode_read(mount, parent_ino, &parent_inode);
+    err = rinfs_inode_read_internal(mount, parent_ino, &parent_inode);
     if (err != RINFS_OK) return err;
     if ((parent_inode.i_mode >> 12) != RINFS_FT_DIR) {
         return RINFS_ERR_NOTDIR;
@@ -28086,7 +29699,7 @@ static int rinfs_mkdirat_owned_unscoped(
     if ((parent_inode.i_flags & (RINFS_IFLG_IMMUT | RINFS_IFLG_APPEND)) != 0) {
         return RINFS_ERR_INVAL;
     }
-    err = rinfs_lookup(mount, parent_ino, name, &existing_ino);
+    err = rinfs_lookup_unscoped(mount, parent_ino, name, &existing_ino);
     if (err == RINFS_OK) return RINFS_ERR_EXIST;
     if (err != RINFS_ERR_NOENT) return err;
 
@@ -28097,14 +29710,14 @@ static int rinfs_mkdirat_owned_unscoped(
 
     /* Allocate new inode */
     uint64_t new_ino;
-    err = rinfs_inode_alloc(mount, &new_ino);
+    err = rinfs_inode_alloc_internal(mount, &new_ino);
     if (err != RINFS_OK) return err;
     
     /* Allocate data block for . and .. */
     uint64_t data_block;
-    err = rinfs_block_alloc(mount, &data_block);
+    err = rinfs_block_alloc_internal(mount, &data_block);
     if (err != RINFS_OK) {
-        rinfs_inode_free(mount, new_ino);
+        rinfs_inode_free_internal(mount, new_ino);
         return err;
     }
     
@@ -28112,8 +29725,8 @@ static int rinfs_mkdirat_owned_unscoped(
     uint32_t block_size = mount->sb.s_block_size;
     uint8_t* block = (uint8_t*)rinfs_malloc(block_size);
     if (!block) {
-        rinfs_block_free(mount, data_block);
-        rinfs_inode_free(mount, new_ino);
+        rinfs_block_free_internal(mount, data_block);
+        rinfs_inode_free_internal(mount, new_ino);
         return RINFS_ERR_NOMEM;
     }
     
@@ -28137,8 +29750,8 @@ static int rinfs_mkdirat_owned_unscoped(
     err = rinfs_block_write_unprepared(mount, data_block, block);
     rinfs_free(block);
     if (err != RINFS_OK) {
-        rinfs_block_free(mount, data_block);
-        rinfs_inode_free(mount, new_ino);
+        rinfs_block_free_internal(mount, data_block);
+        rinfs_inode_free_internal(mount, new_ino);
         return err;
     }
     
@@ -28146,8 +29759,8 @@ static int rinfs_mkdirat_owned_unscoped(
     RinFS_Inode inode;
     err = rinfs_prepare_new_inode(mount, new_ino, &inode);
     if (err != RINFS_OK) {
-        rinfs_block_free(mount, data_block);
-        rinfs_inode_free(mount, new_ino);
+        rinfs_block_free_internal(mount, data_block);
+        rinfs_inode_free_internal(mount, new_ino);
         return err;
     }
     inode.i_mode = (RINFS_FT_DIR << 12) |
@@ -28166,16 +29779,16 @@ static int rinfs_mkdirat_owned_unscoped(
         err = rinfs_inode_set_operation_owner_token(
             mount, &inode, operation_token);
         if (err != RINFS_OK) {
-            rinfs_block_free(mount, data_block);
-            rinfs_inode_free(mount, new_ino);
+            rinfs_block_free_internal(mount, data_block);
+            rinfs_inode_free_internal(mount, new_ino);
             return err;
         }
     }
     
-    err = rinfs_inode_write(mount, new_ino, &inode);
+    err = rinfs_inode_write_internal(mount, new_ino, &inode);
     if (err != RINFS_OK) {
-        rinfs_block_free(mount, data_block);
-        rinfs_inode_free(mount, new_ino);
+        rinfs_block_free_internal(mount, data_block);
+        rinfs_inode_free_internal(mount, new_ino);
         return err;
     }
     err = rinfs_posix_acl_inherit_default(
@@ -28195,8 +29808,8 @@ static int rinfs_mkdirat_owned_unscoped(
     /* Add to parent directory */
     err = dir_add_entry(mount, parent_ino, name, new_ino, RINFS_FT_DIR);
     if (err != RINFS_OK) {
-        rinfs_block_free(mount, data_block);
-        rinfs_inode_free(mount, new_ino);
+        rinfs_block_free_internal(mount, data_block);
+        rinfs_inode_free_internal(mount, new_ino);
         return err;
     }
     
@@ -28230,7 +29843,7 @@ static int rinfs_mkdirat_open_owned_unscoped(
     result = rinfs_mkdirat_owned_unscoped(
         mount, parent_ino, name, mode, uid, gid, NULL, &created_ino, NULL);
     if (result == RINFS_OK) {
-        result = rinfs_inode_read(mount, created_ino, &created_inode);
+        result = rinfs_inode_read_internal(mount, created_ino, &created_inode);
         if (result == RINFS_OK)
             result = rinfs_opendir_ino(mount, created_ino, opened_dir);
         if (result != RINFS_OK && opened_dir->in_use == 1u) {
@@ -28265,12 +29878,11 @@ static int rinfs_mkdir_owned_unscoped(
     char name[RINFS_NAME_MAX + 1];
     uint64_t parent_ino;
     uint64_t created_ino;
+    RinFS_QuotaOperation quota_operation = {0};
     int path_len;
     int last_slash = -1;
     int err;
     if (!mount || !mount->mounted || !path) return RINFS_ERR_INVAL;
-    err = rinfs_mount_prepare_write(mount);
-    if (err != RINFS_OK) return err;
     path_len = 0;
     while (path_len < RINFS_PATH_MAX && path[path_len] != '\0') ++path_len;
     if (path_len == 0 || path_len == RINFS_PATH_MAX) {
@@ -28302,10 +29914,22 @@ static int rinfs_mkdir_owned_unscoped(
         parent_path[last_slash] = '\0';
         rinfs_strcpy(name, path + last_slash + 1);
     }
-    err = rinfs_path_lookup(mount, parent_path, &parent_ino, NULL);
+    err = rinfs_quota_operation_lock(mount, &quota_operation);
     if (err != RINFS_OK) return err;
-    return rinfs_mkdirat_owned(mount, parent_ino, name, mode, uid, gid,
-                               &created_ino);
+    err = rinfs_mount_prepare_write(mount);
+    if (err == RINFS_OK)
+        err = rinfs_path_lookup_unscoped(
+            mount, parent_path, &parent_ino, NULL);
+    if (err == RINFS_OK)
+        err = rinfs_quota_create_reserve_locked(
+            mount, parent_ino, uid, gid, name,
+            mount->sb.s_block_size / RINFS_SECTOR_SIZE,
+            &quota_operation);
+    if (err == RINFS_OK)
+        err = rinfs_mkdirat_owned_unscoped(
+            mount, parent_ino, name, mode, uid, gid, NULL, &created_ino,
+            NULL);
+    return rinfs_quota_operation_end(&quota_operation, err);
 }
 
 int rinfs_mkdir_owned(RinFS_Mount* mount, const char* path, uint16_t mode,
@@ -28395,7 +30019,7 @@ static int64_t rinfs_write_core(RinFS_File* file, const void* buf,
     }
     mutation_err = rinfs_content_mutation_prepare(&mutation);
     if (mutation_err != RINFS_OK) {
-        int refresh_error = rinfs_inode_read(
+        int refresh_error = rinfs_inode_read_internal(
             mount, file->inode_num, &file->inode);
         if (refresh_error != RINFS_OK) {
             rinfs_mount_force_readonly(mount);
@@ -28508,7 +30132,7 @@ static int64_t rinfs_write_core(RinFS_File* file, const void* buf,
                 rinfs_memset(block_buf, 0, block_size);
             } else if (chunk < block_size) {
             /* Partial write - read existing block first */
-                err = rinfs_block_read(mount, phys_block, block_buf);
+                err = rinfs_block_read_internal(mount, phys_block, block_buf);
                 if (err != RINFS_OK) {
                     write_error = err;
                     break;
@@ -28538,7 +30162,7 @@ static int64_t rinfs_write_core(RinFS_File* file, const void* buf,
     
     if (bytes_written == 0 && write_error != RINFS_OK) {
         rinfs_content_mutation_poison(&mutation);
-        int refresh_error = rinfs_inode_read(
+        int refresh_error = rinfs_inode_read_internal(
             mount, file->inode_num, &file->inode);
         if (refresh_error != RINFS_OK) {
             rinfs_mount_force_readonly(mount);
@@ -28572,13 +30196,13 @@ static int64_t rinfs_write_core(RinFS_File* file, const void* buf,
     if (inode_err == RINFS_OK && write_error == RINFS_OK &&
         (((mount->mount_flags & RINFS_MNT_SYNC) != 0) ||
          ((file->inode.i_flags & RINFS_IFLG_SYNC) != 0))) {
-        inode_err = rinfs_sync(mount);
+        inode_err = rinfs_sync_internal(mount);
     }
 
     rinfs_keep_first_error(&content_unlock_error, rinfs_content_mutation_end(&mutation));
     rinfs_free(block_buf);
     if (inode_err != RINFS_OK) {
-        int refresh_error = rinfs_inode_read(
+        int refresh_error = rinfs_inode_read_internal(
             mount, file->inode_num, &file->inode);
         if (refresh_error != RINFS_OK) {
             rinfs_mount_force_readonly(mount);
@@ -28616,7 +30240,7 @@ int64_t rinfs_write(RinFS_File* file, const void* buf, uint64_t size) {
         uint64_t file_block;
         uint64_t block_units;
         int estimate_error;
-        estimate_error = rinfs_inode_read(
+        estimate_error = rinfs_inode_read_internal(
             file->mount, file->inode_num, &current_inode);
         if (estimate_error != RINFS_OK) {
             estimate_error = rinfs_quota_operation_end(
@@ -28765,7 +30389,7 @@ static int rinfs_fallocate_shift_allocate_indirect(
         sizeof(*allocation));
     if (!allocation) return RINFS_ERR_NOMEM;
     rinfs_memset(allocation, 0, sizeof(*allocation));
-    err = rinfs_block_alloc(mount, &block);
+    err = rinfs_block_alloc_internal(mount, &block);
     if (err != RINFS_OK) {
         rinfs_free(allocation);
         return err;
@@ -28825,7 +30449,7 @@ static int rinfs_fallocate_shift_set_block(
             err = RINFS_ERR_CORRUPT;
             break;
         }
-        err = rinfs_block_read(mount, current, contents);
+        err = rinfs_block_read_internal(mount, current, contents);
         if (err != RINFS_OK) break;
         pointers = (uint64_t*)contents;
         child = pointers[indices[level]];
@@ -28914,7 +30538,7 @@ static int rinfs_fallocate_shift_walk_tree(
                       : ptrs_per_block * ptrs_per_block;
     pointers = (uint64_t*)rinfs_malloc(block_size);
     if (!pointers) return RINFS_ERR_NOMEM;
-    err = rinfs_block_read(context->mount, block, pointers);
+    err = rinfs_block_read_internal(context->mount, block, pointers);
     if (err != RINFS_OK) {
         rinfs_free(pointers);
         return err;
@@ -29044,7 +30668,7 @@ static int rinfs_fallocate_internal(
     end = offset + length;
     first_block = offset / block_size;
     last_block = (end - 1u) / block_size;
-    operation_error = rinfs_inode_read(
+    operation_error = rinfs_inode_read_internal(
         file->mount, file->inode_num, &observed);
     if (operation_error != RINFS_OK) goto done;
     file->inode = observed;
@@ -29101,7 +30725,7 @@ static int rinfs_fallocate_internal(
     /* Check already-satisfied ranges before invalidating cache pages. This
      * keeps no-op requests usable with active mappings; a later truncate is
      * ordered after the no-op operation. */
-    operation_error = rinfs_inode_read(file->mount, file->inode_num,
+    operation_error = rinfs_inode_read_internal(file->mount, file->inode_num,
                                        &observed);
     if (operation_error != RINFS_OK) goto done;
     if ((observed.i_mode >> 12u) != RINFS_FT_REG) {
@@ -29395,7 +31019,7 @@ static int rinfs_fallocate_internal(
                     operation_error = RINFS_ERR_NOMEM;
                     break;
                 }
-                operation_error = rinfs_block_read(
+                operation_error = rinfs_block_read_internal(
                     file->mount, physical, contents);
                 if (operation_error == RINFS_OK)
                     operation_error = rinfs_preallocate_add_snapshot(
@@ -29440,7 +31064,7 @@ static int rinfs_fallocate_internal(
                     operation_error = RINFS_ERR_NOMEM;
                     goto rollback;
                 }
-                operation_error = rinfs_block_read(
+                operation_error = rinfs_block_read_internal(
                     file->mount, old_tail_block, tail);
                 if (operation_error == RINFS_OK) {
                     rinfs_memset(tail + old_size % block_size, 0,
@@ -29471,7 +31095,7 @@ static int rinfs_fallocate_internal(
     if (operation_error != RINFS_OK) goto rollback;
     if (((file->mount->mount_flags & RINFS_MNT_SYNC) != 0u) ||
         ((working.i_flags & RINFS_IFLG_SYNC) != 0u)) {
-        operation_error = rinfs_sync(file->mount);
+        operation_error = rinfs_sync_internal(file->mount);
         if (operation_error != RINFS_OK) goto rollback;
     }
     file->inode = mutation.inode;
@@ -29490,7 +31114,7 @@ rollback:
         if (restore_error == RINFS_OK)
             restore_error = disk_flush(file->mount);
         if (restore_error == RINFS_OK)
-            restore_error = rinfs_inode_read(
+            restore_error = rinfs_inode_read_internal(
                 file->mount, file->inode_num, &verify);
         if (restore_error == RINFS_OK &&
             (verify.i_size != prepared_inode.i_size ||
@@ -29534,7 +31158,7 @@ after_prepare:
     rinfs_keep_first_error(
         &content_unlock_error, rinfs_content_mutation_end(&mutation));
     if (operation_error != RINFS_OK) {
-        int refresh_error = rinfs_inode_read(
+        int refresh_error = rinfs_inode_read_internal(
             file->mount, file->inode_num, &file->inode);
         if (refresh_error != RINFS_OK) {
             rinfs_mount_force_readonly(file->mount);
@@ -29608,7 +31232,7 @@ static int rinfs_fallocate_shift_internal(
     end = offset + length;
     first_block = offset / block_size;
     range_blocks = length / block_size;
-    operation_error = rinfs_inode_read(
+    operation_error = rinfs_inode_read_internal(
         file->mount, file->inode_num, &observed);
     if (operation_error != RINFS_OK) goto done;
     if ((observed.i_mode >> 12u) != RINFS_FT_REG) {
@@ -29739,7 +31363,7 @@ static int rinfs_fallocate_shift_internal(
     if (operation_error != RINFS_OK) goto rollback;
     if (((file->mount->mount_flags & RINFS_MNT_SYNC) != 0u) ||
         ((updated.i_flags & RINFS_IFLG_SYNC) != 0u)) {
-        operation_error = rinfs_sync(file->mount);
+        operation_error = rinfs_sync_internal(file->mount);
         if (operation_error != RINFS_OK) goto rollback;
     }
     file->inode = mutation.inode;
@@ -29757,7 +31381,7 @@ rollback:
         if (restore_error == RINFS_OK)
             restore_error = disk_flush(file->mount);
         if (restore_error == RINFS_OK)
-            restore_error = rinfs_inode_read(
+            restore_error = rinfs_inode_read_internal(
                 file->mount, file->inode_num, &verify);
         if (restore_error == RINFS_OK &&
             (verify.i_size != prepared_inode.i_size ||
@@ -29806,7 +31430,7 @@ after_prepare:
     rinfs_keep_first_error(
         &content_unlock_error, rinfs_content_mutation_end(&mutation));
     if (operation_error != RINFS_OK) {
-        int refresh_error = rinfs_inode_read(
+        int refresh_error = rinfs_inode_read_internal(
             file->mount, file->inode_num, &file->inode);
         if (refresh_error != RINFS_OK) {
             rinfs_mount_force_readonly(file->mount);
@@ -29883,7 +31507,7 @@ static int rinfs_readdir_unleased(RinFS_Dir* dir, RinFS_DirEntry* entry) {
             return err != RINFS_OK ? err : 0;
         }
         
-        err = rinfs_block_read(mount, phys_block, block);
+        err = rinfs_block_read_internal(mount, phys_block, block);
         if (err != RINFS_OK) {
             rinfs_free(block);
             return err;
@@ -29937,7 +31561,7 @@ static int rinfs_readdir_core(RinFS_Dir* dir, RinFS_DirEntry* entry) {
     int err;
     int result;
     if (!entry) return rinfs_content_unlock_status((RINFS_ERR_INVAL), content_unlock_error);
-    err = rinfs_inode_read(dir->mount, dir->inode_num, &observed);
+    err = rinfs_inode_read_internal(dir->mount, dir->inode_num, &observed);
     if (err != RINFS_OK) return rinfs_content_unlock_status((err), content_unlock_error);
     if (dir->content_pin_active &&
         observed.i_generation != dir->content_pin_generation)
@@ -29946,7 +31570,7 @@ static int rinfs_readdir_core(RinFS_Dir* dir, RinFS_DirEntry* entry) {
         dir->mount, dir->inode_num, observed.i_generation, 0,
         &lease, &token);
     if (err != RINFS_OK) return rinfs_content_unlock_status((err), content_unlock_error);
-    err = rinfs_inode_read(dir->mount, dir->inode_num, &dir->inode);
+    err = rinfs_inode_read_internal(dir->mount, dir->inode_num, &dir->inode);
     if (err != RINFS_OK || dir->inode.i_generation != observed.i_generation) {
         rinfs_keep_first_error(&content_unlock_error, rinfs_content_lease_release(dir->mount, dir->inode_num,
                                     observed.i_generation, token, 0));
@@ -29960,12 +31584,21 @@ static int rinfs_readdir_core(RinFS_Dir* dir, RinFS_DirEntry* entry) {
 
 int rinfs_readdir(RinFS_Dir* dir, RinFS_DirEntry* entry) {
     RinFS_CloseReferenceOperationLease operation;
+    RinFS_VolumeOperationScope volume_operation = {0};
     int result;
     int release_result;
     if (!entry) return RINFS_ERR_INVAL;
     result = rinfs_directory_operation_begin(dir, &operation);
     if (result != RINFS_OK) return result;
+    result = rinfs_volume_operation_scope_begin(
+        dir->mount, &volume_operation);
+    if (result != RINFS_OK) {
+        release_result = rinfs_close_ref_end_operation(&operation);
+        return release_result == RINFS_OK ? result : release_result;
+    }
     result = rinfs_readdir_core(dir, entry);
+    result = (int)rinfs_volume_operation_scope_finish(
+        &volume_operation, result);
     release_result = rinfs_close_ref_end_operation(&operation);
     return release_result == RINFS_OK ? result : release_result;
 }
@@ -30006,7 +31639,7 @@ static int rinfs_seekdir_unleased(RinFS_Dir* dir, uint64_t position) {
             rinfs_free(block);
             return err != RINFS_OK ? err : RINFS_ERR_CORRUPT;
         }
-        err = rinfs_block_read(mount, phys_block, block);
+        err = rinfs_block_read_internal(mount, phys_block, block);
         if (err != RINFS_OK) {
             rinfs_free(block);
             return err;
@@ -30062,7 +31695,7 @@ static int rinfs_seekdir_core(RinFS_Dir* dir, uint64_t position) {
     uint64_t token = 0u;
     int err;
     int result;
-    err = rinfs_inode_read(dir->mount, dir->inode_num, &observed);
+    err = rinfs_inode_read_internal(dir->mount, dir->inode_num, &observed);
     if (err != RINFS_OK) return rinfs_content_unlock_status((err), content_unlock_error);
     if (dir->content_pin_active &&
         observed.i_generation != dir->content_pin_generation)
@@ -30071,7 +31704,7 @@ static int rinfs_seekdir_core(RinFS_Dir* dir, uint64_t position) {
         dir->mount, dir->inode_num, observed.i_generation, 0,
         &lease, &token);
     if (err != RINFS_OK) return rinfs_content_unlock_status((err), content_unlock_error);
-    err = rinfs_inode_read(dir->mount, dir->inode_num, &dir->inode);
+    err = rinfs_inode_read_internal(dir->mount, dir->inode_num, &dir->inode);
     if (err != RINFS_OK || dir->inode.i_generation != observed.i_generation) {
         rinfs_keep_first_error(&content_unlock_error, rinfs_content_lease_release(dir->mount, dir->inode_num,
                                     observed.i_generation, token, 0));
@@ -30085,10 +31718,19 @@ static int rinfs_seekdir_core(RinFS_Dir* dir, uint64_t position) {
 
 int rinfs_seekdir(RinFS_Dir* dir, uint64_t position) {
     RinFS_CloseReferenceOperationLease operation;
+    RinFS_VolumeOperationScope volume_operation = {0};
     int result = rinfs_directory_operation_begin(dir, &operation);
     int release_result;
     if (result != RINFS_OK) return result;
+    result = rinfs_volume_operation_scope_begin(
+        dir->mount, &volume_operation);
+    if (result != RINFS_OK) {
+        release_result = rinfs_close_ref_end_operation(&operation);
+        return release_result == RINFS_OK ? result : release_result;
+    }
     result = rinfs_seekdir_core(dir, position);
+    result = (int)rinfs_volume_operation_scope_finish(
+        &volume_operation, result);
     release_result = rinfs_close_ref_end_operation(&operation);
     return release_result == RINFS_OK ? result : release_result;
 }
@@ -30118,9 +31760,12 @@ static int rinfs_opendir_unscoped(
     
     rinfs_memset(dir, 0, sizeof(RinFS_Dir));
     
-    uint64_t ino;
-    int err = rinfs_path_lookup(mount, path, &ino, &dir->inode);
-    if (err != RINFS_OK) return err;
+    uint64_t ino = 0u;
+    int err = rinfs_path_lookup_unscoped(mount, path, &ino, &dir->inode);
+    if (err != RINFS_OK) {
+        rinfs_memset(dir, 0, sizeof(RinFS_Dir));
+        return err;
+    }
     
     if ((dir->inode.i_mode >> 12) != RINFS_FT_DIR) {
         return RINFS_ERR_NOTDIR;
@@ -30176,13 +31821,19 @@ static int rinfs_open_directory_scope_finish(
 
 int rinfs_opendir(RinFS_Mount* mount, const char* path, RinFS_Dir* dir) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
     int error;
     if (!mount || !mount->mounted || !path || !dir)
         return RINFS_ERR_INVAL;
     rinfs_memset(dir, 0, sizeof(*dir));
     error = rinfs_mount_operation_scope_begin(mount, &operation);
     if (error != RINFS_OK) return error;
+    error = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (error != RINFS_OK)
+        return rinfs_open_directory_scope_finish(&operation, error, dir);
     error = rinfs_opendir_unscoped(mount, path, dir);
+    error = (int)rinfs_volume_operation_scope_finish(
+        &volume_operation, error);
     return rinfs_open_directory_scope_finish(&operation, error, dir);
 }
 
@@ -30195,7 +31846,7 @@ static int rinfs_opendir_ino_unscoped(
 
     if (!mount || !mount->mounted || !dir) return RINFS_ERR_INVAL;
     rinfs_memset(dir, 0, sizeof(RinFS_Dir));
-    err = rinfs_inode_read(mount, ino, &dir->inode);
+    err = rinfs_inode_read_internal(mount, ino, &dir->inode);
     if (err != RINFS_OK) return err;
     if ((dir->inode.i_mode >> 12) != RINFS_FT_DIR) return RINFS_ERR_NOTDIR;
     err = rinfs_close_ref_reserve(mount, ino, dir->inode.i_generation,
@@ -30221,12 +31872,18 @@ static int rinfs_opendir_ino_unscoped(
 
 int rinfs_opendir_ino(RinFS_Mount* mount, uint64_t ino, RinFS_Dir* dir) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
     int error;
     if (!mount || !mount->mounted || !dir) return RINFS_ERR_INVAL;
     rinfs_memset(dir, 0, sizeof(*dir));
     error = rinfs_mount_operation_scope_begin(mount, &operation);
     if (error != RINFS_OK) return error;
+    error = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (error != RINFS_OK)
+        return rinfs_open_directory_scope_finish(&operation, error, dir);
     error = rinfs_opendir_ino_unscoped(mount, ino, dir);
+    error = (int)rinfs_volume_operation_scope_finish(
+        &volume_operation, error);
     return rinfs_open_directory_scope_finish(&operation, error, dir);
 }
 
@@ -30248,10 +31905,12 @@ static int rinfs_closedir_core(RinFS_Dir* dir) {
     if (dir->content_reclaim_pending == 1 &&
         dir->content_pin_active == 0) {
         int retry = rinfs_reclaim_deferred_inode(mount, ino, generation);
+        if (retry == RINFS_ERR_PENDING || retry == RINFS_ERR_STALE)
+            retry = RINFS_OK;
         if (retry != RINFS_OK) return retry;
         dir->content_reclaim_pending = 0;
         dir->in_use = 0;
-        return rinfs_delete_on_close_reap(mount);
+        return rinfs_delete_on_close_reap_unscoped(mount);
     }
     if (dir->content_reclaim_pending != 0 ||
         dir->content_pin_active != 1) return RINFS_ERR_CORRUPT;
@@ -30262,15 +31921,13 @@ static int rinfs_closedir_core(RinFS_Dir* dir) {
         dir->close_reference_cookie, dir->close_reference_mount_epoch,
         0u, 0u, 0u);
     if (err != RINFS_OK) return err;
-    delete_reap_error = rinfs_delete_on_close_reap(mount);
-    if (!reclaim) {
-        dir->in_use = 0;
-        return delete_reap_error;
-    }
-    reclaim = rinfs_reclaim_deferred_inode(mount, ino, generation);
-    if (reclaim != RINFS_OK) {
+    delete_reap_error = rinfs_delete_on_close_reap_unscoped(mount);
+    err = rinfs_reclaim_deferred_inode(mount, ino, generation);
+    if (err == RINFS_ERR_PENDING || err == RINFS_ERR_STALE)
+        err = RINFS_OK;
+    if (err != RINFS_OK) {
         dir->content_reclaim_pending = 1;
-        return reclaim;
+        return err;
     }
     dir->in_use = 0;
     return delete_reap_error;
@@ -30406,7 +32063,7 @@ static int rinfs_dirent_mark_delete_on_close(RinFS_Mount* mount,
             err = err == RINFS_OK ? RINFS_ERR_NOENT : err;
             break;
         }
-        err = rinfs_block_read(mount, physical_block, block);
+        err = rinfs_block_read_internal(mount, physical_block, block);
         if (err != RINFS_OK) break;
         if (block_size - block_offset < RINFS_DIRENT_HEADER_SIZE) {
             position = (file_block + 1u) * block_size;
@@ -30469,7 +32126,7 @@ static int rinfs_delete_on_close_disk_marker_matches(
     name_length = rinfs_strlen(name);
     if (name_length == 0u || name_length > RINFS_NAME_MAX)
         return RINFS_ERR_CORRUPT;
-    result = rinfs_inode_read(mount, parent_ino, &parent_inode);
+    result = rinfs_inode_read_internal(mount, parent_ino, &parent_inode);
     if (result == RINFS_ERR_NOENT || result == RINFS_ERR_STALE)
         return RINFS_OK;
     if (result != RINFS_OK) return result;
@@ -30495,7 +32152,7 @@ static int rinfs_delete_on_close_disk_marker_matches(
             result = RINFS_ERR_CORRUPT;
             break;
         }
-        result = rinfs_block_read(mount, physical_block, block);
+        result = rinfs_block_read_internal(mount, physical_block, block);
         if (result != RINFS_OK) break;
         if (block_size - block_offset < RINFS_DIRENT_HEADER_SIZE) {
             position = (file_block + 1u) * block_size;
@@ -30514,7 +32171,7 @@ static int rinfs_delete_on_close_disk_marker_matches(
             rinfs_memcmp(entry->d_name, name, name_length) == 0) {
             if (entry->d_inode == target_ino &&
                 (entry->d_file_type & RINFS_DIRENT_DELETE_ON_CLOSE) != 0u) {
-                result = rinfs_inode_read(mount, target_ino, &target_inode);
+                result = rinfs_inode_read_internal(mount, target_ino, &target_inode);
                 if (result == RINFS_ERR_NOENT ||
                     result == RINFS_ERR_STALE) {
                     result = RINFS_OK;
@@ -30586,7 +32243,7 @@ static int rinfs_dirent_remove_identity(RinFS_Mount* mount,
             return rinfs_content_unlock_status((err != RINFS_OK ? err : RINFS_ERR_NOENT), content_unlock_error);
         }
         
-        err = rinfs_block_read(mount, phys_block, block);
+        err = rinfs_block_read_internal(mount, phys_block, block);
         if (err != RINFS_OK) {
             rinfs_free(block);
             rinfs_keep_first_error(&content_unlock_error, rinfs_content_mutation_end(&mutation));
@@ -30664,7 +32321,7 @@ static int rinfs_dir_is_effectively_empty(RinFS_Mount* mount, uint64_t dir_ino,
             return (err == RINFS_OK) ? RINFS_ERR_CORRUPT : err;
         }
 
-        err = rinfs_block_read(mount, phys_block, block);
+        err = rinfs_block_read_internal(mount, phys_block, block);
         if (err != RINFS_OK) {
             rinfs_free(block);
             return err;
@@ -30817,18 +32474,18 @@ static int rinfs_delete_on_close_register_unscoped(
         result = rinfs_journal_transaction_unlock_status(mount, result);
         return rinfs_mount_runtime_free_status(mount, pending, result);
     }
-    result = rinfs_inode_read(mount, parent_ino, &parent_inode);
+    result = rinfs_inode_read_internal(mount, parent_ino, &parent_inode);
     if (result != RINFS_OK || parent_inode.i_generation != parent_generation ||
         (parent_inode.i_mode >> 12u) != RINFS_FT_DIR) {
         result = result == RINFS_OK ? RINFS_ERR_STALE : result;
         goto done;
     }
-    result = rinfs_lookup(mount, parent_ino, name, &found_ino);
+    result = rinfs_lookup_unscoped(mount, parent_ino, name, &found_ino);
     if (result != RINFS_OK || found_ino != target_ino) {
         result = result == RINFS_OK ? RINFS_ERR_STALE : result;
         goto done;
     }
-    result = rinfs_inode_read(mount, target_ino, &target_inode);
+    result = rinfs_inode_read_internal(mount, target_ino, &target_inode);
     if (result != RINFS_OK ||
         target_inode.i_generation != target_generation ||
         (((target_inode.i_mode >> 12u) == RINFS_FT_DIR) != directory)) {
@@ -30931,13 +32588,19 @@ int rinfs_delete_on_close_register_scoped_v1(
     int directory, const RinFS_DeleteOnCloseWatchScopeV1* watch_scope,
     const char* path) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
     int error;
     if (!mount) return RINFS_ERR_INVAL;
     error = rinfs_mount_operation_scope_begin(mount, &operation);
     if (error != RINFS_OK) return error;
+    error = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (error != RINFS_OK)
+        return rinfs_mount_operation_scope_finish(&operation, error);
     error = rinfs_delete_on_close_register_unscoped(
         mount, parent_ino, parent_generation, name, target_ino,
         target_generation, directory, watch_scope, path);
+    error = (int)rinfs_volume_operation_scope_finish_mutation(
+        &volume_operation, error);
     return rinfs_mount_operation_scope_finish(&operation, error);
 }
 
@@ -30951,7 +32614,7 @@ static int rinfs_delete_on_close_find_directory_name(
 
     if (!mount || !name_out || parent_ino == 0u || child_ino == 0u)
         return RINFS_ERR_INVAL;
-    result = rinfs_inode_read(mount, parent_ino, &parent_inode);
+    result = rinfs_inode_read_internal(mount, parent_ino, &parent_inode);
     if (result != RINFS_OK) return result;
     if ((parent_inode.i_mode >> 12u) != RINFS_FT_DIR ||
         parent_inode.i_size == 0u ||
@@ -30971,7 +32634,7 @@ static int rinfs_delete_on_close_find_directory_name(
             if (result == RINFS_OK) result = RINFS_ERR_CORRUPT;
             goto done;
         }
-        result = rinfs_block_read(mount, physical_block, block);
+        result = rinfs_block_read_internal(mount, physical_block, block);
         if (result != RINFS_OK) goto done;
         while (offset < mount->sb.s_block_size) {
             RinFS_DirEntry* entry;
@@ -31041,7 +32704,7 @@ static int rinfs_delete_on_close_reconstruct_path(
         uint64_t parent;
         if (++traversed >= mount->sb.s_inode_count)
             return RINFS_ERR_CORRUPT;
-        result = rinfs_lookup(mount, current, "..", &parent);
+        result = rinfs_lookup_unscoped(mount, current, "..", &parent);
         if (result != RINFS_OK || parent == 0u || parent == current)
             return result == RINFS_OK ? RINFS_ERR_CORRUPT : result;
         result = rinfs_delete_on_close_find_directory_name(
@@ -31120,23 +32783,24 @@ static int rinfs_delete_on_close_reap_inode(RinFS_Mount* mount,
                   mount, parent_ino, name, path)
             : RINFS_OK;
         if (result == RINFS_OK) {
-            result = rinfs_inode_read(mount, parent_ino, &parent_inode);
+            result = rinfs_inode_read_internal(mount, parent_ino, &parent_inode);
             if (result == RINFS_ERR_NOENT) {
                 satisfied = 1;
             } else if (result == RINFS_OK &&
                 parent_inode.i_generation != parent_generation) {
                 satisfied = 1;
             } else if (result == RINFS_OK) {
-                result = rinfs_lookup(mount, parent_ino, name, &found_ino);
+                result = rinfs_lookup_unscoped(
+                    mount, parent_ino, name, &found_ino);
                 if (result == RINFS_ERR_NOENT ||
                     (result == RINFS_OK && found_ino != target_ino)) {
                     satisfied = 1;
                 } else if (result == RINFS_OK) {
                     result = directory
-                        ? rinfs_rmdir_entry_expected(
+                        ? rinfs_rmdir_entry_expected_unscoped(
                               mount, parent_ino, parent_generation, name,
                               target_ino, target_generation)
-                        : rinfs_unlink_entry_expected(
+                        : rinfs_unlink_entry_expected_unscoped(
                               mount, parent_ino, parent_generation, name,
                               target_ino, target_generation);
                     if (result == RINFS_OK) removed = 1;
@@ -31421,7 +33085,7 @@ static int rinfs_delete_on_close_recover(RinFS_Mount* mount) {
         RinFS_Inode directory_inode;
         uint64_t file_blocks;
 
-        result = rinfs_inode_read(mount, dir_ino, &directory_inode);
+        result = rinfs_inode_read_internal(mount, dir_ino, &directory_inode);
         if (result != RINFS_OK) goto done;
         if ((directory_inode.i_mode >> 12u) != RINFS_FT_DIR ||
             directory_inode.i_generation == 0u ||
@@ -31441,7 +33105,7 @@ static int rinfs_delete_on_close_recover(RinFS_Mount* mount) {
                 if (result == RINFS_OK) result = RINFS_ERR_CORRUPT;
                 goto done;
             }
-            result = rinfs_block_read(mount, physical_block, block);
+            result = rinfs_block_read_internal(mount, physical_block, block);
             if (result != RINFS_OK) goto done;
             while (offset < mount->sb.s_block_size) {
                 RinFS_DirEntry* entry;
@@ -31474,7 +33138,7 @@ static int rinfs_delete_on_close_recover(RinFS_Mount* mount) {
                         if (entry_type == RINFS_FT_DIR ||
                             (entry->d_file_type &
                              RINFS_DIRENT_DELETE_ON_CLOSE) != 0u) {
-                            result = rinfs_inode_read(mount, entry->d_inode,
+                            result = rinfs_inode_read_internal(mount, entry->d_inode,
                                                       &target_inode);
                             if (result != RINFS_OK) goto done;
                             if (!rinfs_check_inode_type(target_inode.i_mode) ||
@@ -31614,7 +33278,7 @@ static int rinfs_dir_update_dotdot(RinFS_Mount* mount, uint64_t dir_ino, uint64_
             return rinfs_content_unlock_status(((err == RINFS_OK) ? RINFS_ERR_CORRUPT : err), content_unlock_error);
         }
 
-        err = rinfs_block_read(mount, phys_block, block);
+        err = rinfs_block_read_internal(mount, phys_block, block);
         if (err != RINFS_OK) {
             rinfs_free(block);
             rinfs_keep_first_error(&content_unlock_error, rinfs_content_mutation_end(&mutation));
@@ -31659,14 +33323,14 @@ static int rinfs_dir_recount_links(RinFS_Mount* mount, uint64_t dir_ino) {
     uint32_t inode_generation;
     uint8_t* block = NULL;
     uint32_t links = 2u;
-    int err = rinfs_inode_read(mount, dir_ino, &inode);
+    int err = rinfs_inode_read_internal(mount, dir_ino, &inode);
     if (err != RINFS_OK) return rinfs_content_unlock_status((err), content_unlock_error);
     if ((inode.i_mode >> 12) != RINFS_FT_DIR) return rinfs_content_unlock_status((RINFS_ERR_NOTDIR), content_unlock_error);
     inode_generation = inode.i_generation;
     err = rinfs_content_lease_acquire(mount, dir_ino, inode_generation, 1,
                                       &lease, &lease_token);
     if (err != RINFS_OK) return rinfs_content_unlock_status((err), content_unlock_error);
-    err = rinfs_inode_read(mount, dir_ino, &live_inode);
+    err = rinfs_inode_read_internal(mount, dir_ino, &live_inode);
     if (err != RINFS_OK ||
         live_inode.i_generation != inode_generation ||
         (live_inode.i_mode >> 12) != RINFS_FT_DIR) {
@@ -31689,7 +33353,7 @@ static int rinfs_dir_recount_links(RinFS_Mount* mount, uint64_t dir_ino) {
             err = err == RINFS_OK ? RINFS_ERR_CORRUPT : err;
             goto done;
         }
-        err = rinfs_block_read(mount, phys_block, block);
+        err = rinfs_block_read_internal(mount, phys_block, block);
         if (err != RINFS_OK) goto done;
         uint32_t off = 0;
         while (off < mount->sb.s_block_size) {
@@ -31761,7 +33425,7 @@ static int rinfs_count_inode_namespace_links(RinFS_Mount* mount,
         uint64_t valid_bits = remaining < bits_per_bitmap
                             ? remaining : bits_per_bitmap;
 
-        err = rinfs_block_read(mount,
+        err = rinfs_block_read_internal(mount,
                                mount->sb.s_inode_bitmap + bitmap_index,
                                bitmap);
         if (err != RINFS_OK) goto out;
@@ -31775,7 +33439,7 @@ static int rinfs_count_inode_namespace_links(RinFS_Mount* mount,
                 continue;
             }
             ino = first_ino + bit;
-            err = rinfs_inode_read(mount, ino, &inode);
+            err = rinfs_inode_read_internal(mount, ino, &inode);
             if (err != RINFS_OK) goto out;
             /* A zero-link directory with an orphan intent may already have
              * had its contents removed while inode reclaim is pending. It
@@ -31804,7 +33468,7 @@ static int rinfs_count_inode_namespace_links(RinFS_Mount* mount,
                     if (err == RINFS_OK) err = RINFS_ERR_CORRUPT;
                     goto out;
                 }
-                err = rinfs_block_read(mount, physical_block,
+                err = rinfs_block_read_internal(mount, physical_block,
                                        directory_block);
                 if (err != RINFS_OK) goto out;
 
@@ -31866,13 +33530,13 @@ static int rinfs_journal_release_replaced(RinFS_Mount* mount,
     int err = rinfs_inode_bitmap_test(mount, replaced_ino, &allocated);
     if (err != RINFS_OK || !allocated) return err;
 
-    err = rinfs_inode_read(mount, replaced_ino, &inode);
+    err = rinfs_inode_read_internal(mount, replaced_ino, &inode);
     if (err != RINFS_OK) return err;
 
     /* rinfs_inode_free clears the inode before its bitmap bit. Complete that
      * operation if power was lost in the small interval between those writes. */
     if (rinfs_inode_is_cleared(&inode)) {
-        return rinfs_inode_free(mount, replaced_ino);
+        return rinfs_inode_free_internal(mount, replaced_ino);
     }
 
     type = (uint8_t)(inode.i_mode >> 12);
@@ -31885,7 +33549,7 @@ static int rinfs_journal_release_replaced(RinFS_Mount* mount,
         inode.i_size = 0;
         err = rinfs_inode_release_from(mount, replaced_ino, &inode, 0, 1);
         if (err != RINFS_OK) return err;
-        return rinfs_inode_free(mount, replaced_ino);
+        return rinfs_inode_free_internal(mount, replaced_ino);
     }
 
     err = rinfs_count_inode_namespace_links(mount, replaced_ino,
@@ -31895,7 +33559,7 @@ static int rinfs_journal_release_replaced(RinFS_Mount* mount,
         inode.i_size = 0;
         err = rinfs_inode_release_from(mount, replaced_ino, &inode, 0, 1);
         if (err != RINFS_OK) return err;
-        return rinfs_inode_free(mount, replaced_ino);
+        return rinfs_inode_free_internal(mount, replaced_ino);
     }
 
     if (inode.i_links != observed_links ||
@@ -31927,19 +33591,19 @@ static int rinfs_rmdir_journal_recover(
                      record->old_name_len + 1u) != 0)
         return RINFS_ERR_CORRUPT;
 
-    err = rinfs_inode_read(mount, record->old_dir, &parent_inode);
+    err = rinfs_inode_read_internal(mount, record->old_dir, &parent_inode);
     if (err != RINFS_OK ||
         (parent_inode.i_mode >> 12u) != RINFS_FT_DIR)
         return err == RINFS_OK ? RINFS_ERR_CORRUPT : err;
     err = rinfs_inode_bitmap_test(mount, record->old_ino, &allocated);
     if (err != RINFS_OK) return err;
     if (!allocated) return RINFS_ERR_CORRUPT;
-    err = rinfs_inode_read(mount, record->old_ino, &target_inode);
+    err = rinfs_inode_read_internal(mount, record->old_ino, &target_inode);
     if (err != RINFS_OK ||
         (target_inode.i_mode >> 12u) != RINFS_FT_DIR)
         return err == RINFS_OK ? RINFS_ERR_CORRUPT : err;
 
-    err = rinfs_lookup(mount, record->old_dir, record->old_name,
+    err = rinfs_lookup_unscoped(mount, record->old_dir, record->old_name,
                        &observed_ino);
     if (err == RINFS_OK) {
         /* The old entry means removal never committed. A different inode at
@@ -31979,7 +33643,7 @@ static int rinfs_rename_journal_recover(RinFS_Mount* mount) {
     }
 
     RinFS_Inode moved_inode;
-    err = rinfs_inode_read(mount, record.old_ino, &moved_inode);
+    err = rinfs_inode_read_internal(mount, record.old_ino, &moved_inode);
     if (err != RINFS_OK || !rinfs_check_inode_type(moved_inode.i_mode) ||
         (moved_inode.i_mode >> 12) != record.old_type) {
         return RINFS_ERR_CORRUPT;
@@ -31991,16 +33655,16 @@ static int rinfs_rename_journal_recover(RinFS_Mount* mount) {
         uint64_t new_observed = 0u;
         int old_state;
         int new_state;
-        err = rinfs_inode_read(mount, record.replaced_ino,
+        err = rinfs_inode_read_internal(mount, record.replaced_ino,
                                &exchanged_inode);
         if (err != RINFS_OK ||
             !rinfs_check_inode_type(exchanged_inode.i_mode) ||
             (exchanged_inode.i_mode >> 12u) != record.old_type)
             return RINFS_ERR_CORRUPT;
 
-        old_state = rinfs_lookup(mount, record.old_dir, record.old_name,
+        old_state = rinfs_lookup_unscoped(mount, record.old_dir, record.old_name,
                                  &old_observed);
-        new_state = rinfs_lookup(mount, record.new_dir, record.new_name,
+        new_state = rinfs_lookup_unscoped(mount, record.new_dir, record.new_name,
                                  &new_observed);
         if ((old_state != RINFS_OK && old_state != RINFS_ERR_NOENT) ||
             (new_state != RINFS_OK && new_state != RINFS_ERR_NOENT) ||
@@ -32051,7 +33715,7 @@ static int rinfs_rename_journal_recover(RinFS_Mount* mount) {
     }
 
     uint64_t ino;
-    err = rinfs_lookup(mount, record.new_dir, record.new_name, &ino);
+    err = rinfs_lookup_unscoped(mount, record.new_dir, record.new_name, &ino);
     if (err == RINFS_OK && ino != record.old_ino) {
         if ((record.flags & RINFS_RENAME_HAS_REPLACED) == 0 ||
             ino != record.replaced_ino) {
@@ -32068,7 +33732,7 @@ static int rinfs_rename_journal_recover(RinFS_Mount* mount) {
     }
     if (err != RINFS_OK) return err;
 
-    err = rinfs_lookup(mount, record.old_dir, record.old_name, &ino);
+    err = rinfs_lookup_unscoped(mount, record.old_dir, record.old_name, &ino);
     if (err == RINFS_OK) {
         if (ino != record.old_ino) return RINFS_ERR_CORRUPT;
         err = rinfs_dirent_remove(mount, record.old_dir, record.old_name);
@@ -32108,13 +33772,13 @@ static int rinfs_release_replaced_inode(RinFS_Mount* mount, uint64_t ino,
     uint32_t generation;
     int defer;
     if (links_after_out) *links_after_out = 0u;
-    int err = rinfs_inode_read(mount, ino, &inode);
+    int err = rinfs_inode_read_internal(mount, ino, &inode);
     if (err != RINFS_OK) return rinfs_content_unlock_status((err), content_unlock_error);
     generation = inode.i_generation;
     err = rinfs_content_lease_acquire(mount, ino, generation, 1,
                                       &lease, &lease_token);
     if (err != RINFS_OK) return rinfs_content_unlock_status((err), content_unlock_error);
-    err = rinfs_inode_read(mount, ino, &inode);
+    err = rinfs_inode_read_internal(mount, ino, &inode);
     if (err != RINFS_OK || inode.i_generation != generation ||
         (inode.i_mode >> 12u) != expected_type) {
         rinfs_keep_first_error(&content_unlock_error, rinfs_content_lease_release(mount, ino, generation, lease_token, 1));
@@ -32143,6 +33807,13 @@ static int rinfs_release_replaced_inode(RinFS_Mount* mount, uint64_t ino,
         return rinfs_content_unlock_status((err), content_unlock_error);
     }
     defer = rinfs_content_delete_mark(mount, ino, generation);
+    if (defer < 0) {
+        rinfs_mount_force_readonly(mount);
+        rinfs_keep_first_error(&content_unlock_error,
+            rinfs_content_lease_release(mount, ino, generation,
+                                        lease_token, 1));
+        return rinfs_content_unlock_status(defer, content_unlock_error);
+    }
     if (defer) {
         err = rinfs_inode_orphan_commit(mount, ino, &inode, 1);
         rinfs_keep_first_error(&content_unlock_error, rinfs_content_lease_release(mount, ino, generation, lease_token, 1));
@@ -32219,7 +33890,7 @@ static int rinfs_directory_contains(RinFS_Mount* mount,
             return RINFS_OK;
         }
         if (current == RINFS_INODE_ROOT) return RINFS_OK;
-        result = rinfs_lookup(mount, current, "..", &parent);
+        result = rinfs_lookup_unscoped(mount, current, "..", &parent);
         if (result != RINFS_OK) return result;
         if (parent == 0u || parent == current) return RINFS_ERR_CORRUPT;
         current = parent;
@@ -32265,10 +33936,10 @@ static int rinfs_rename_impl(RinFS_Mount* mount, uint64_t old_dir,
         if (expected_source_inode != 0u) {
             uint64_t actual_inode = 0u;
             RinFS_Inode actual;
-            int expected_result = rinfs_lookup(
+            int expected_result = rinfs_lookup_unscoped(
                 mount, old_dir, old_name, &actual_inode);
             if (expected_result != RINFS_OK) return expected_result;
-            expected_result = rinfs_inode_read(mount, actual_inode, &actual);
+            expected_result = rinfs_inode_read_internal(mount, actual_inode, &actual);
             if (expected_result != RINFS_OK) return expected_result;
             if (actual_inode != expected_source_inode ||
                 actual.i_generation != expected_source_generation)
@@ -32278,18 +33949,18 @@ static int rinfs_rename_impl(RinFS_Mount* mount, uint64_t old_dir,
     }
 
     uint64_t old_ino;
-    int err = rinfs_lookup(mount, old_dir, old_name, &old_ino);
+    int err = rinfs_lookup_unscoped(mount, old_dir, old_name, &old_ino);
     if (err != RINFS_OK) return err;
 
     RinFS_Inode old_inode;
     RinFS_Inode old_parent_inode;
-    err = rinfs_inode_read(mount, old_ino, &old_inode);
+    err = rinfs_inode_read_internal(mount, old_ino, &old_inode);
     if (err != RINFS_OK) return err;
     if (expected_source_inode != 0u &&
         (old_ino != expected_source_inode ||
          old_inode.i_generation != expected_source_generation))
         return RINFS_ERR_STALE;
-    err = rinfs_inode_read(mount, old_dir, &old_parent_inode);
+    err = rinfs_inode_read_internal(mount, old_dir, &old_parent_inode);
     if (err != RINFS_OK) return err;
     if (expected_old_parent_generation != 0u &&
         old_parent_inode.i_generation != expected_old_parent_generation)
@@ -32298,7 +33969,7 @@ static int rinfs_rename_impl(RinFS_Mount* mount, uint64_t old_dir,
     if (new_dir == old_dir) {
         new_parent_inode = old_parent_inode;
     } else {
-        err = rinfs_inode_read(mount, new_dir, &new_parent_inode);
+        err = rinfs_inode_read_internal(mount, new_dir, &new_parent_inode);
         if (err != RINFS_OK) return err;
     }
     if (expected_new_parent_generation != 0u &&
@@ -32313,12 +33984,12 @@ static int rinfs_rename_impl(RinFS_Mount* mount, uint64_t old_dir,
     uint64_t new_existing_ino = 0;
     RinFS_Inode new_existing_inode;
     int has_new_existing = 0;
-    err = rinfs_lookup(mount, new_dir, new_name, &new_existing_ino);
+    err = rinfs_lookup_unscoped(mount, new_dir, new_name, &new_existing_ino);
     if (err == RINFS_OK) {
         if (rename_mode == RINFS_RENAME_MODE_NOREPLACE)
             return RINFS_ERR_EXIST;
         has_new_existing = 1;
-        err = rinfs_inode_read(mount, new_existing_ino, &new_existing_inode);
+        err = rinfs_inode_read_internal(mount, new_existing_ino, &new_existing_inode);
         if (err != RINFS_OK) return err;
 
         if (new_existing_ino == old_ino) {
@@ -32432,11 +34103,11 @@ static int rinfs_rename_impl(RinFS_Mount* mount, uint64_t old_dir,
         }
         rinfs_touch_changed(&old_inode);
         rinfs_touch_changed(&new_existing_inode);
-        err = rinfs_inode_write(mount, old_ino, &old_inode);
+        err = rinfs_inode_write_internal(mount, old_ino, &old_inode);
         if (err == RINFS_OK)
-            err = rinfs_inode_write(mount, new_existing_ino,
+            err = rinfs_inode_write_internal(mount, new_existing_ino,
                                     &new_existing_inode);
-        if (err == RINFS_OK) err = rinfs_sync(mount);
+        if (err == RINFS_OK) err = rinfs_sync_internal(mount);
         if (err != RINFS_OK) {
             rinfs_mount_recovery_fence(
                 mount, RINFS_READONLY_RECOVERY_NAMESPACE_JOURNAL, err);
@@ -32494,7 +34165,7 @@ static int rinfs_rename_impl(RinFS_Mount* mount, uint64_t old_dir,
     }
 
     /* The destination must reach stable storage before the source can vanish. */
-    err = rinfs_sync(mount);
+    err = rinfs_sync_internal(mount);
     if (err != RINFS_OK) {
         if ((mount->sb.s_compat_features &
              RINFS_FEATURE_COMPAT_RENAME_JOURNAL) != 0u)
@@ -32593,7 +34264,7 @@ static int rinfs_rename_impl(RinFS_Mount* mount, uint64_t old_dir,
     } else {
         rinfs_touch_changed(&old_inode);
     }
-    err = rinfs_inode_write(mount, old_ino, &old_inode);
+    err = rinfs_inode_write_internal(mount, old_ino, &old_inode);
     if (err != RINFS_OK) {
         if ((mount->sb.s_compat_features &
              RINFS_FEATURE_COMPAT_RENAME_JOURNAL) != 0u)
@@ -32733,14 +34404,14 @@ static int rinfs_unlink_internal(RinFS_Mount* mount, uint64_t dir_ino,
     
     /* Look up the file */
     uint64_t file_ino;
-    int err = rinfs_lookup(mount, dir_ino, name, &file_ino);
+    int err = rinfs_lookup_unscoped(mount, dir_ino, name, &file_ino);
     if (err != RINFS_OK) return rinfs_content_unlock_status((err), content_unlock_error);
     if (expected_inode != 0u && file_ino != expected_inode)
         return rinfs_content_unlock_status((RINFS_ERR_STALE), content_unlock_error);
     
     /* Read file inode */
     RinFS_Inode file_inode;
-    err = rinfs_inode_read(mount, file_ino, &file_inode);
+    err = rinfs_inode_read_internal(mount, file_ino, &file_inode);
     if (err != RINFS_OK) return rinfs_content_unlock_status((err), content_unlock_error);
     inode_generation = file_inode.i_generation;
     if (expected_generation != 0u &&
@@ -32750,7 +34421,7 @@ static int rinfs_unlink_internal(RinFS_Mount* mount, uint64_t dir_ino,
                                       inode_generation, 1,
                                       &lease, &lease_token);
     if (err != RINFS_OK) return rinfs_content_unlock_status((err), content_unlock_error);
-    err = rinfs_inode_read(mount, file_ino, &file_inode);
+    err = rinfs_inode_read_internal(mount, file_ino, &file_inode);
     if (err != RINFS_OK || file_inode.i_generation != inode_generation) {
         rinfs_keep_first_error(&content_unlock_error, rinfs_content_lease_release(mount, file_ino, inode_generation,
                                     lease_token, 1));
@@ -32798,6 +34469,15 @@ static int rinfs_unlink_internal(RinFS_Mount* mount, uint64_t dir_ino,
     if (file_inode.i_links == 0) {
         defer_reclaim = rinfs_content_delete_mark(
             mount, file_ino, inode_generation);
+        if (defer_reclaim < 0) {
+            rinfs_mount_force_readonly(mount);
+            rinfs_keep_first_error(&content_unlock_error,
+                rinfs_content_lease_release(mount, file_ino,
+                                            inode_generation, lease_token,
+                                            1));
+            return rinfs_content_unlock_status(
+                defer_reclaim, content_unlock_error);
+        }
         if (defer_reclaim) {
             /* Keep size/map/data intact for existing open file objects. The
              * final close reclaims this zero-link lifetime. */
@@ -32832,9 +34512,13 @@ static int rinfs_unlink_internal(RinFS_Mount* mount, uint64_t dir_ino,
 
 int rinfs_unlink(RinFS_Mount* mount, uint64_t dir_ino, const char* name) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_QuotaOperation quota_operation = {0};
     int result = rinfs_mount_operation_scope_begin(mount, &operation);
     if (result != RINFS_OK) return result;
-    result = rinfs_unlink_internal(mount, dir_ino, name, 0u, 0u);
+    result = rinfs_quota_operation_lock(mount, &quota_operation);
+    if (result == RINFS_OK)
+        result = rinfs_unlink_internal(mount, dir_ino, name, 0u, 0u);
+    result = rinfs_quota_operation_end(&quota_operation, result);
     return rinfs_mount_operation_scope_finish(&operation, result);
 }
 
@@ -32842,13 +34526,17 @@ int rinfs_unlink_expected(RinFS_Mount* mount, uint64_t dir_ino,
                           const char* name, uint64_t expected_inode,
                           uint32_t expected_generation) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_QuotaOperation quota_operation = {0};
     int result;
     if (expected_inode == 0u || expected_generation == 0u)
         return RINFS_ERR_INVAL;
     result = rinfs_mount_operation_scope_begin(mount, &operation);
     if (result != RINFS_OK) return result;
-    result = rinfs_unlink_internal(mount, dir_ino, name, expected_inode,
-                                   expected_generation);
+    result = rinfs_quota_operation_lock(mount, &quota_operation);
+    if (result == RINFS_OK)
+        result = rinfs_unlink_internal(mount, dir_ino, name, expected_inode,
+                                       expected_generation);
+    result = rinfs_quota_operation_end(&quota_operation, result);
     return rinfs_mount_operation_scope_finish(&operation, result);
 }
 
@@ -32863,7 +34551,7 @@ static int rinfs_unlink_entry_expected_unscoped(
         return RINFS_ERR_INVAL;
     result = rinfs_journal_transaction_lock(mount);
     if (result != RINFS_OK) return result;
-    result = rinfs_inode_read(mount, parent_ino, &parent_inode);
+    result = rinfs_inode_read_internal(mount, parent_ino, &parent_inode);
     if (result == RINFS_OK &&
         (parent_inode.i_generation != parent_generation ||
          (parent_inode.i_mode >> 12u) != RINFS_FT_DIR))
@@ -32901,14 +34589,14 @@ static int rinfs_rmdir_internal(RinFS_Mount* mount, uint64_t parent_ino,
     
     /* Look up the directory */
     uint64_t dir_ino;
-    int err = rinfs_lookup(mount, parent_ino, name, &dir_ino);
+    int err = rinfs_lookup_unscoped(mount, parent_ino, name, &dir_ino);
     if (err != RINFS_OK) return rinfs_content_unlock_status((err), content_unlock_error);
     if (expected_inode != 0u && dir_ino != expected_inode)
         return rinfs_content_unlock_status((RINFS_ERR_STALE), content_unlock_error);
     
     /* Read directory inode */
     RinFS_Inode dir_inode;
-    err = rinfs_inode_read(mount, dir_ino, &dir_inode);
+    err = rinfs_inode_read_internal(mount, dir_ino, &dir_inode);
     if (err != RINFS_OK) return rinfs_content_unlock_status((err), content_unlock_error);
     
     /* Check it's a directory */
@@ -32925,7 +34613,7 @@ static int rinfs_rmdir_internal(RinFS_Mount* mount, uint64_t parent_ino,
     if (err != RINFS_OK) return rinfs_content_unlock_status((err), content_unlock_error);
     {
         RinFS_Inode live_inode;
-        err = rinfs_inode_read(mount, dir_ino, &live_inode);
+        err = rinfs_inode_read_internal(mount, dir_ino, &live_inode);
         if (err != RINFS_OK ||
             !rinfs_content_inode_equal(mount, &dir_inode, &live_inode) ||
             (expected_generation != 0u &&
@@ -33010,6 +34698,19 @@ static int rinfs_rmdir_internal(RinFS_Mount* mount, uint64_t parent_ino,
     }
     defer_reclaim = rinfs_content_delete_mark(
         mount, dir_ino, inode_generation);
+    if (defer_reclaim < 0) {
+        if (journal_enabled)
+            rinfs_mount_recovery_fence(
+                mount, RINFS_READONLY_RECOVERY_NAMESPACE_JOURNAL,
+                defer_reclaim);
+        else
+            rinfs_mount_force_readonly(mount);
+        rinfs_keep_first_error(&content_unlock_error,
+            rinfs_content_lease_release(mount, dir_ino,
+                                        inode_generation, lease_token, 1));
+        return rinfs_content_unlock_status(
+            defer_reclaim, content_unlock_error);
+    }
 
     /* Keep the zero-link inode and journal record until the parent link count
      * is durably recounted. Mount recovery replays this exact step if power is
@@ -33062,14 +34763,18 @@ static int rinfs_rmdir_internal(RinFS_Mount* mount, uint64_t parent_ino,
 /* Remove an empty directory. */
 int rinfs_rmdir(RinFS_Mount* mount, uint64_t parent_ino, const char* name) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_QuotaOperation quota_operation = {0};
     int result;
     result = rinfs_mount_operation_scope_begin(mount, &operation);
     if (result != RINFS_OK) return result;
-    result = rinfs_journal_transaction_lock(mount);
+    result = rinfs_quota_operation_lock(mount, &quota_operation);
+    if (result == RINFS_OK)
+        result = rinfs_journal_transaction_lock(mount);
     if (result == RINFS_OK) {
         result = rinfs_rmdir_internal(mount, parent_ino, name, 0u, 0u);
         result = rinfs_journal_transaction_unlock_status(mount, result);
     }
+    result = rinfs_quota_operation_end(&quota_operation, result);
     return rinfs_mount_operation_scope_finish(&operation, result);
 }
 
@@ -33077,17 +34782,21 @@ int rinfs_rmdir_expected(RinFS_Mount* mount, uint64_t parent_ino,
                          const char* name, uint64_t expected_inode,
                          uint32_t expected_generation) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_QuotaOperation quota_operation = {0};
     int result;
     if (expected_inode == 0u || expected_generation == 0u)
         return RINFS_ERR_INVAL;
     result = rinfs_mount_operation_scope_begin(mount, &operation);
     if (result != RINFS_OK) return result;
-    result = rinfs_journal_transaction_lock(mount);
+    result = rinfs_quota_operation_lock(mount, &quota_operation);
+    if (result == RINFS_OK)
+        result = rinfs_journal_transaction_lock(mount);
     if (result == RINFS_OK) {
         result = rinfs_rmdir_internal(
             mount, parent_ino, name, expected_inode, expected_generation);
         result = rinfs_journal_transaction_unlock_status(mount, result);
     }
+    result = rinfs_quota_operation_end(&quota_operation, result);
     return rinfs_mount_operation_scope_finish(&operation, result);
 }
 
@@ -33102,7 +34811,7 @@ static int rinfs_rmdir_entry_expected_unscoped(
         return RINFS_ERR_INVAL;
     result = rinfs_journal_transaction_lock(mount);
     if (result != RINFS_OK) return result;
-    result = rinfs_inode_read(mount, parent_ino, &parent_inode);
+    result = rinfs_inode_read_internal(mount, parent_ino, &parent_inode);
     if (result == RINFS_OK &&
         (parent_inode.i_generation != parent_generation ||
          (parent_inode.i_mode >> 12u) != RINFS_FT_DIR))
@@ -33126,13 +34835,13 @@ static int rinfs_link_unscoped(RinFS_Mount* mount, uint64_t dir_ino,
 
     /* Check if name already exists */
     uint64_t existing;
-    if (rinfs_lookup(mount, dir_ino, name, &existing) == RINFS_OK) {
+    if (rinfs_lookup_unscoped(mount, dir_ino, name, &existing) == RINFS_OK) {
         return RINFS_ERR_EXIST;
     }
 
     /* Read target inode */
     RinFS_Inode target_inode;
-    err = rinfs_inode_read(mount, target_ino, &target_inode);
+    err = rinfs_inode_read_internal(mount, target_ino, &target_inode);
     if (err != RINFS_OK) return err;
 
     /* Cannot hard link directories */
@@ -33152,7 +34861,7 @@ static int rinfs_link_unscoped(RinFS_Mount* mount, uint64_t dir_ino,
     /* Increment link count on target */
     target_inode.i_links++;
     rinfs_touch_changed(&target_inode);
-    err = rinfs_inode_write(mount, target_ino, &target_inode);
+    err = rinfs_inode_write_internal(mount, target_ino, &target_inode);
     if (err != RINFS_OK) {
         /* The directory entry and inode count are one namespace mutation.
          * If the inode publication fails, remove the just-created entry so
@@ -33207,7 +34916,7 @@ static int rinfs_link_tmpfile_core(RinFS_File* file, uint64_t dir_ino,
         result = RINFS_ERR_STALE;
         goto done;
     }
-    result = rinfs_inode_read(mount, file->inode_num, &inode);
+    result = rinfs_inode_read_internal(mount, file->inode_num, &inode);
     if (result != RINFS_OK) goto done;
     if (inode.i_generation != file->content_pin_generation ||
         (inode.i_mode >> 12u) != RINFS_FT_REG ||
@@ -33216,7 +34925,7 @@ static int rinfs_link_tmpfile_core(RinFS_File* file, uint64_t dir_ino,
         result = RINFS_ERR_STALE;
         goto done;
     }
-    result = rinfs_inode_read(mount, dir_ino, &parent_inode);
+    result = rinfs_inode_read_internal(mount, dir_ino, &parent_inode);
     if (result != RINFS_OK) goto done;
     if ((parent_inode.i_mode >> 12u) != RINFS_FT_DIR) {
         result = RINFS_ERR_NOTDIR;
@@ -33226,7 +34935,7 @@ static int rinfs_link_tmpfile_core(RinFS_File* file, uint64_t dir_ino,
         result = RINFS_ERR_INVAL;
         goto done;
     }
-    result = rinfs_lookup(mount, dir_ino, name, &existing_ino);
+    result = rinfs_lookup_unscoped(mount, dir_ino, name, &existing_ino);
     if (result == RINFS_OK) {
         result = RINFS_ERR_EXIST;
         goto done;
@@ -33236,14 +34945,14 @@ static int rinfs_link_tmpfile_core(RinFS_File* file, uint64_t dir_ino,
     result = rinfs_dirent_add_unscoped(
         mount, dir_ino, name, file->inode_num, RINFS_FT_REG);
     if (result != RINFS_OK) {
-        int lookup = rinfs_lookup(mount, dir_ino, name, &existing_ino);
+        int lookup = rinfs_lookup_unscoped(mount, dir_ino, name, &existing_ino);
         if (lookup != RINFS_OK || existing_ino != file->inode_num)
             goto done;
         /* The namespace block can be committed even if the caller reports a
          * later readback error. Continue the same idempotent publication. */
     }
 
-    result = rinfs_inode_read(mount, file->inode_num, &inode);
+    result = rinfs_inode_read_internal(mount, file->inode_num, &inode);
     if (result != RINFS_OK) goto done;
     if (inode.i_generation != file->content_pin_generation ||
         (inode.i_flags & RINFS_IFLG_ORPHAN_INTENT) == 0u) {
@@ -33263,7 +34972,7 @@ static int rinfs_link_tmpfile_core(RinFS_File* file, uint64_t dir_ino,
         result = rinfs_inode_orphan_commit(mount, file->inode_num, &inode, 0);
     if (result != RINFS_OK) {
         RinFS_Inode observed;
-        int read_result = rinfs_inode_read(mount, file->inode_num, &observed);
+        int read_result = rinfs_inode_read_internal(mount, file->inode_num, &observed);
         if (read_result != RINFS_OK ||
             observed.i_generation != file->content_pin_generation ||
             observed.i_links == 0u) {
@@ -33322,7 +35031,7 @@ static int rinfs_symlink_owned_unscoped(
     int prepare_error = rinfs_mount_prepare_write(mount);
     if (prepare_error != RINFS_OK) return prepare_error;
 
-    int err = rinfs_inode_read(mount, dir_ino, &parent_inode);
+    int err = rinfs_inode_read_internal(mount, dir_ino, &parent_inode);
     if (err != RINFS_OK) return err;
 
     if ((parent_inode.i_mode >> 12u) != RINFS_FT_DIR)
@@ -33342,7 +35051,7 @@ static int rinfs_symlink_owned_unscoped(
 
     /* Check if name already exists */
     uint64_t existing;
-    err = rinfs_lookup(mount, dir_ino, name, &existing);
+    err = rinfs_lookup_unscoped(mount, dir_ino, name, &existing);
     if (err == RINFS_OK) return RINFS_ERR_EXIST;
     if (err != RINFS_ERR_NOENT) return err;
 
@@ -33353,13 +35062,13 @@ static int rinfs_symlink_owned_unscoped(
 
     /* Allocate new inode for symlink */
     uint64_t link_ino;
-    err = rinfs_inode_alloc(mount, &link_ino);
+    err = rinfs_inode_alloc_internal(mount, &link_ino);
     if (err != RINFS_OK) return err;
 
     /* Initialize symlink inode */
     err = rinfs_prepare_new_inode(mount, link_ino, &link_inode);
     if (err != RINFS_OK) {
-        rinfs_inode_free(mount, link_ino);
+        rinfs_inode_free_internal(mount, link_ino);
         return err;
     }
     link_inode.i_mode = (RINFS_FT_LNK << 12) | 0777; /* lrwxrwxrwx */
@@ -33375,7 +35084,7 @@ static int rinfs_symlink_owned_unscoped(
         err = rinfs_inode_set_operation_owner_token(
             mount, &link_inode, operation_token);
         if (err != RINFS_OK) {
-            rinfs_inode_free(mount, link_ino);
+            rinfs_inode_free_internal(mount, link_ino);
             return err;
         }
     }
@@ -33387,9 +35096,9 @@ static int rinfs_symlink_owned_unscoped(
     } else {
         /* Allocate data block for longer paths */
         uint64_t block;
-        err = rinfs_block_alloc(mount, &block);
+        err = rinfs_block_alloc_internal(mount, &block);
         if (err != RINFS_OK) {
-            rinfs_inode_free(mount, link_ino);
+            rinfs_inode_free_internal(mount, link_ino);
             return err;
         }
 
@@ -33397,8 +35106,8 @@ static int rinfs_symlink_owned_unscoped(
         uint32_t block_size = mount->sb.s_block_size;
         uint8_t* buf = (uint8_t*)rinfs_malloc(block_size);
         if (!buf) {
-            rinfs_block_free(mount, block);
-            rinfs_inode_free(mount, link_ino);
+            rinfs_block_free_internal(mount, block);
+            rinfs_inode_free_internal(mount, link_ino);
             return RINFS_ERR_NOMEM;
         }
 
@@ -33408,8 +35117,8 @@ static int rinfs_symlink_owned_unscoped(
         rinfs_free(buf);
 
         if (err != RINFS_OK) {
-            rinfs_block_free(mount, block);
-            rinfs_inode_free(mount, link_ino);
+            rinfs_block_free_internal(mount, block);
+            rinfs_inode_free_internal(mount, link_ino);
             return err;
         }
 
@@ -33418,12 +35127,12 @@ static int rinfs_symlink_owned_unscoped(
     }
 
     /* Write symlink inode */
-    err = rinfs_inode_write(mount, link_ino, &link_inode);
+    err = rinfs_inode_write_internal(mount, link_ino, &link_inode);
     if (err != RINFS_OK) {
         if (link_inode.i_block[0]) {
-            rinfs_block_free(mount, link_inode.i_block[0]);
+            rinfs_block_free_internal(mount, link_inode.i_block[0]);
         }
-        rinfs_inode_free(mount, link_ino);
+        rinfs_inode_free_internal(mount, link_ino);
         return err;
     }
 
@@ -33432,9 +35141,9 @@ static int rinfs_symlink_owned_unscoped(
         mount, dir_ino, name, link_ino, RINFS_FT_LNK);
     if (err != RINFS_OK) {
         if (link_inode.i_block[0]) {
-            rinfs_block_free(mount, link_inode.i_block[0]);
+            rinfs_block_free_internal(mount, link_inode.i_block[0]);
         }
-        rinfs_inode_free(mount, link_ino);
+        rinfs_inode_free_internal(mount, link_ino);
         return err;
     }
 
@@ -33455,7 +35164,7 @@ static int rinfs_readlink_unscoped(RinFS_Mount* mount, uint64_t ino,
 
     /* Read inode */
     RinFS_Inode inode;
-    int err = rinfs_inode_read(mount, ino, &inode);
+    int err = rinfs_inode_read_internal(mount, ino, &inode);
     if (err != RINFS_OK) return err;
 
     /* Check it's a symlink */
@@ -33487,7 +35196,7 @@ static int rinfs_readlink_unscoped(RinFS_Mount* mount, uint64_t ino,
         uint8_t* data = (uint8_t*)rinfs_malloc(block_size);
         if (!data) return RINFS_ERR_NOMEM;
 
-        err = rinfs_block_read(mount, inode.i_block[0], data);
+        err = rinfs_block_read_internal(mount, inode.i_block[0], data);
         if (err != RINFS_OK) {
             rinfs_free(data);
             return err;
@@ -33572,7 +35281,7 @@ static int rinfs_truncate_ino_unscoped(
                     err = RINFS_ERR_NOMEM;
                     goto failed;
                 }
-                err = rinfs_block_read(mount, phys_block, block);
+                err = rinfs_block_read_internal(mount, phys_block, block);
                 if (err == RINFS_OK) {
                     rinfs_memset(block + (size % block_size), 0,
                                  block_size - (size % block_size));
@@ -33603,7 +35312,7 @@ static int rinfs_truncate_ino_unscoped(
                     err = RINFS_ERR_NOMEM;
                     goto failed;
                 }
-                err = rinfs_block_read(mount, phys_block, block);
+                err = rinfs_block_read_internal(mount, phys_block, block);
                 if (err == RINFS_OK) {
                     rinfs_memset(block + (old_size % block_size), 0,
                                  (uint32_t)(zero_end - old_size));
@@ -33642,7 +35351,7 @@ int rinfs_truncate_ino(RinFS_Mount* mount, uint64_t ino, uint64_t size) {
     error = rinfs_quota_operation_lock(mount, &quota_operation);
     if (error != RINFS_OK)
         return rinfs_mount_operation_scope_finish(&operation, error);
-    error = rinfs_inode_read(mount, ino, &inode);
+    error = rinfs_inode_read_internal(mount, ino, &inode);
     if (error == RINFS_OK)
         error = rinfs_quota_operation_check(
             &quota_operation, inode.i_uid, inode.i_gid,
@@ -33859,6 +35568,165 @@ static int rinfs_restore_transaction_registry_audit_locked(void) {
     return 1;
 }
 
+static int rinfs_restore_volume_barrier_transaction_admit(
+    RinFS_Mount* mount) {
+#if defined(RIN_KERNEL)
+    (void)mount;
+    return RINFS_OK;
+#else
+    RinFS_QuotaVolumeLock* entry = NULL;
+    uint64_t process_id;
+    int error = RINFS_ERR_BUSY;
+    if (!mount || mount->mount_epoch == 0u) return RINFS_ERR_INVAL;
+    process_id = rinfs_restore_current_process_id();
+    if (process_id == 0u) return RINFS_ERR_BUSY;
+    rinfs_spin_lock(&g_rinfs_quota_volume_registry_lock);
+    for (uint32_t index = 0u;
+         index < RINFS_QUOTA_VOLUME_LOCK_CAPACITY; ++index) {
+        RinFS_QuotaVolumeLock* candidate =
+            &g_rinfs_quota_volume_locks[index];
+        if (candidate->initialized != 0u &&
+            candidate->dev_id == mount->dev_id &&
+            candidate->dev_offset == mount->dev_offset) {
+            entry = candidate;
+            break;
+        }
+    }
+    if (entry && !rinfs_quota_volume_restore_state_valid(entry))
+        error = RINFS_ERR_CORRUPT;
+    else if (entry && entry->restore_barrier_active == 1u &&
+        entry->restore_recovery_active == 0u &&
+        entry->restore_owner_mount == mount &&
+        entry->restore_owner_mount_epoch == mount->mount_epoch &&
+        entry->restore_owner_process_id == process_id)
+        error = RINFS_OK;
+    else if (entry && (entry->restore_barrier_active > 1u ||
+                       entry->restore_recovery_active > 1u))
+        error = RINFS_ERR_CORRUPT;
+    rinfs_spin_unlock(&g_rinfs_quota_volume_registry_lock);
+    if (error == RINFS_ERR_CORRUPT) rinfs_mount_force_readonly(mount);
+    return error;
+#endif
+}
+
+static int rinfs_restore_volume_barrier_recovery_begin(
+    RinFS_Mount* mount) {
+#if defined(RIN_KERNEL)
+    (void)mount;
+    return RINFS_OK;
+#else
+    RinFS_VolumeOperationScope volume_operation = {0};
+    RinFS_QuotaVolumeLock* entry = NULL;
+    uint64_t process_id;
+    int error;
+    int unlock_error;
+    if (!mount || mount->mount_epoch == 0u) return RINFS_ERR_INVAL;
+    if (!rinfs_restore_internal_recovery_scope_allows(mount))
+        return RINFS_ERR_BUSY;
+    process_id = rinfs_restore_current_process_id();
+    if (process_id == 0u) return RINFS_ERR_BUSY;
+    error = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (error != RINFS_OK) return error;
+
+    /* Restore transaction admission and recovery election share this lock.
+     * A forgotten transaction has no handle record, while a live/failed
+     * transaction must be explicitly retired before replay can take over. */
+    rinfs_spin_lock(&g_rinfs_restore_transaction_lock);
+    if (!rinfs_restore_transaction_registry_audit_locked()) {
+        error = RINFS_ERR_CORRUPT;
+    } else {
+        error = RINFS_OK;
+        for (uint32_t index = 0u;
+             index < RINFS_MAX_RESTORE_TRANSACTION_HANDLES; ++index) {
+            RinFS_RestoreTransactionHandleRecord* record =
+                &g_rinfs_restore_transaction_handles[index];
+            if (record->state != 0u && record->mount &&
+                record->mount->dev_id == mount->dev_id &&
+                record->mount->dev_offset == mount->dev_offset) {
+                error = RINFS_ERR_PENDING;
+                break;
+            }
+        }
+    }
+    if (error == RINFS_OK) {
+        entry = volume_operation.lock;
+        rinfs_spin_lock(&g_rinfs_quota_volume_registry_lock);
+        if (entry->owner_mount != mount ||
+            __atomic_load_n(&entry->lock_word, __ATOMIC_ACQUIRE) !=
+                rinfs_shared_lock_token(mount)) {
+            error = RINFS_ERR_STALE;
+        } else if (!rinfs_quota_volume_restore_state_valid(entry)) {
+            error = RINFS_ERR_CORRUPT;
+        } else if (entry->restore_recovery_active != 0u) {
+            error = RINFS_ERR_PENDING;
+        } else if (entry->restore_barrier_active == 0u &&
+                   entry->users == UINT32_MAX) {
+            error = RINFS_ERR_OVERFLOW;
+        } else {
+            if (entry->restore_barrier_active == 0u) ++entry->users;
+            entry->restore_owner_mount = mount;
+            entry->restore_owner_mount_epoch = mount->mount_epoch;
+            entry->restore_owner_process_id = process_id;
+            entry->restore_recovery_active = 1u;
+            __atomic_store_n(&entry->restore_barrier_active, 1u,
+                             __ATOMIC_RELEASE);
+            error = RINFS_OK;
+        }
+        rinfs_spin_unlock(&g_rinfs_quota_volume_registry_lock);
+    }
+    rinfs_spin_unlock(&g_rinfs_restore_transaction_lock);
+    unlock_error = (int)rinfs_volume_operation_scope_finish(
+        &volume_operation, RINFS_OK);
+    if (error == RINFS_OK) error = unlock_error;
+    if (error == RINFS_ERR_CORRUPT) rinfs_mount_force_readonly(mount);
+    return error;
+#endif
+}
+
+static int rinfs_restore_volume_barrier_recovery_finish(
+    RinFS_Mount* mount, int recovery_succeeded) {
+#if defined(RIN_KERNEL)
+    (void)mount;
+    (void)recovery_succeeded;
+    return RINFS_OK;
+#else
+    RinFS_QuotaVolumeLock* entry = NULL;
+    uint64_t process_id;
+    int error = RINFS_ERR_STALE;
+    if (!mount || mount->mount_epoch == 0u ||
+        (recovery_succeeded != 0 && recovery_succeeded != 1))
+        return RINFS_ERR_INVAL;
+    process_id = rinfs_restore_current_process_id();
+    if (process_id == 0u) return RINFS_ERR_BUSY;
+    if (recovery_succeeded) return rinfs_restore_volume_barrier_clear(mount);
+    rinfs_spin_lock(&g_rinfs_quota_volume_registry_lock);
+    for (uint32_t index = 0u;
+         index < RINFS_QUOTA_VOLUME_LOCK_CAPACITY; ++index) {
+        RinFS_QuotaVolumeLock* candidate =
+            &g_rinfs_quota_volume_locks[index];
+        if (candidate->initialized != 0u &&
+            candidate->dev_id == mount->dev_id &&
+            candidate->dev_offset == mount->dev_offset) {
+            entry = candidate;
+            break;
+        }
+    }
+    if (entry && !rinfs_quota_volume_restore_state_valid(entry))
+        error = RINFS_ERR_CORRUPT;
+    else if (entry && entry->restore_barrier_active == 1u &&
+        entry->restore_recovery_active == 1u &&
+        entry->restore_owner_mount == mount &&
+        entry->restore_owner_mount_epoch == mount->mount_epoch &&
+        entry->restore_owner_process_id == process_id) {
+        entry->restore_recovery_active = 0u;
+        error = RINFS_OK;
+    }
+    rinfs_spin_unlock(&g_rinfs_quota_volume_registry_lock);
+    if (error == RINFS_ERR_CORRUPT) rinfs_mount_force_readonly(mount);
+    return error;
+#endif
+}
+
 static int rinfs_restore_mount_has_live_content(RinFS_Mount* mount) {
     RinFS_ContentLeaseNode* node;
     uint64_t visited = 0u;
@@ -33937,7 +35805,7 @@ static int rinfs_restore_cache_sync_for_recovery(RinFS_Mount* mount) {
     int error = RINFS_OK;
     for (uint32_t attempt = 0u;
          attempt < RINFS_RESTORE_RECOVERY_ATTEMPTS; ++attempt) {
-        error = rinfs_sync(mount);
+        error = rinfs_sync_internal(mount);
         if (error != RINFS_ERR_IO && error != RINFS_ERR_NOMEM)
             return error;
     }
@@ -34465,6 +36333,16 @@ static int rinfs_restore_transaction_operation_begin(
         rinfs_spin_unlock(&g_rinfs_restore_transaction_lock);
         return RINFS_ERR_CORRUPT;
     }
+    {
+        int barrier_error =
+            rinfs_restore_volume_barrier_transaction_admit(record->mount);
+        if (barrier_error != RINFS_OK) {
+            rinfs_spin_unlock(&g_rinfs_restore_transaction_lock);
+            if (barrier_error == RINFS_ERR_CORRUPT)
+                rinfs_mount_force_readonly(record->mount);
+            return barrier_error;
+        }
+    }
     record->operation_active = 1u;
     operation->slot = (uint32_t)(record -
         g_rinfs_restore_transaction_handles);
@@ -34850,7 +36728,7 @@ static int rinfs_restore_record_store(RinFS_Mount* mount,
     rinfs_memcpy(mount->sb.s_padding, record, sizeof(*record));
     mount->sb.s_incompat_features |=
         RINFS_FEATURE_INCOMPAT_RESTORE_PENDING;
-    error = rinfs_sync(mount);
+    error = rinfs_sync_internal(mount);
     if (error != RINFS_OK)
         rinfs_mount_recovery_fence(
             mount, RINFS_READONLY_RECOVERY_RESTORE_REPLAY, error);
@@ -34871,7 +36749,7 @@ static int rinfs_restore_record_clear(RinFS_Mount* mount) {
     rinfs_memset(mount->sb.s_padding, 0, sizeof(RinFS_RestoreRecord));
     mount->sb.s_incompat_features &=
         ~RINFS_FEATURE_INCOMPAT_RESTORE_PENDING;
-    error = rinfs_sync(mount);
+    error = rinfs_sync_internal(mount);
     if (error != RINFS_OK) {
         /* Keep the last checksummed phase available for an explicit retry.
          * The clear may have reached storage even when sync reported an
@@ -34902,7 +36780,7 @@ static int rinfs_restore_lookup_child(RinFS_Mount* mount, uint64_t parent,
     if (error != RINFS_OK) return error;
     if (child == 0u || child > mount->sb.s_inode_count)
         return RINFS_ERR_CORRUPT;
-    error = rinfs_inode_read(mount, child, &inode);
+    error = rinfs_inode_read_internal(mount, child, &inode);
     if (error != RINFS_OK) return error;
     if (((inode.i_mode >> 12u) & 0x0fu) != type)
         return RINFS_ERR_CORRUPT;
@@ -35025,7 +36903,7 @@ static int rinfs_restore_remove_tree_contents(RinFS_Mount* mount,
         if (found) {
             RinFS_Inode child_inode;
             uint32_t child_type = (entry.d_file_type & 0x0fu);
-            error = rinfs_inode_read(mount, entry.d_inode, &child_inode);
+            error = rinfs_inode_read_internal(mount, entry.d_inode, &child_inode);
             if (error != RINFS_OK) {
                 result = error;
                 break;
@@ -35086,7 +36964,7 @@ static int rinfs_restore_file_sync_close(RinFS_File* file) {
     error = rinfs_fsync(file);
     close_error = rinfs_close(file);
     if (error == RINFS_OK) error = close_error;
-    if (error == RINFS_OK) error = rinfs_sync(mount);
+    if (error == RINFS_OK) error = rinfs_sync_internal(mount);
     return error;
 }
 
@@ -35121,7 +36999,7 @@ static int rinfs_restore_apply_metadata(
          (uint16_t)~RINFS_RESTORE_PERSISTENT_FLAGS) != 0u ||
         !rinfs_restore_times_valid(times) || change_time_seconds < 0)
         return RINFS_ERR_CORRUPT;
-    error = rinfs_inode_read(mount, inode_number, &inode);
+    error = rinfs_inode_read_internal(mount, inode_number, &inode);
     if (error != RINFS_OK) return error;
     if (inode.i_generation != generation ||
         ((inode.i_mode >> 12u) & 0x0fu) != inode_type)
@@ -35155,7 +37033,7 @@ static int rinfs_restore_apply_metadata(
         if (error != RINFS_OK) return error;
     }
 
-    error = rinfs_inode_read(mount, inode_number, &inode);
+    error = rinfs_inode_read_internal(mount, inode_number, &inode);
     if (error != RINFS_OK) return error;
     if (inode.i_generation != generation ||
         ((inode.i_mode >> 12u) & 0x0fu) != inode_type)
@@ -35166,9 +37044,9 @@ static int rinfs_restore_apply_metadata(
     inode.i_uid = uid;
     inode.i_gid = gid;
     inode.i_ctime = (uint64_t)change_time_seconds;
-    error = rinfs_inode_write(mount, inode_number, &inode);
+    error = rinfs_inode_write_internal(mount, inode_number, &inode);
     if (error != RINFS_OK) return error;
-    return rinfs_sync(mount);
+    return rinfs_sync_internal(mount);
 }
 
 static int rinfs_restore_apply_metadata_log(RinFS_Mount* mount,
@@ -35205,7 +37083,7 @@ static int rinfs_restore_apply_metadata_log(RinFS_Mount* mount,
         int close_error = rinfs_close(&file);
         if (error == RINFS_OK) error = close_error;
     }
-    if (error == RINFS_OK) error = rinfs_sync(mount);
+    if (error == RINFS_OK) error = rinfs_sync_internal(mount);
     return error;
 }
 
@@ -35245,7 +37123,7 @@ static int rinfs_restore_move_children(RinFS_Mount* mount,
             if (error >= 0 && close_error != RINFS_OK) error = close_error;
         }
         if (error < 0) return error;
-        if (!found) return rinfs_sync(mount);
+        if (!found) return rinfs_sync_internal(mount);
         error = rinfs_rename_no_replace(mount, source_inode, name,
                                         destination_inode, name);
         if (error != RINFS_OK) return error;
@@ -35262,7 +37140,7 @@ static int rinfs_restore_delete_named(RinFS_Mount* mount, uint64_t parent,
     if (error != RINFS_OK) return error;
     if (expected != 0u && inode_number != expected)
         return RINFS_ERR_CORRUPT;
-    error = rinfs_inode_read(mount, inode_number, &inode);
+    error = rinfs_inode_read_internal(mount, inode_number, &inode);
     if (error != RINFS_OK) return error;
     if (((inode.i_mode >> 12u) & 0x0fu) != expected_type)
         return RINFS_ERR_CORRUPT;
@@ -35346,7 +37224,7 @@ static int rinfs_restore_transaction_remove_dir(RinFS_Mount* mount,
         return RINFS_ERR_CORRUPT;
     error = rinfs_restore_directory_empty(mount, tx);
     if (error != RINFS_OK) return error;
-    error = rinfs_inode_read(mount, tx, &inode);
+    error = rinfs_inode_read_internal(mount, tx, &inode);
     if (error != RINFS_OK) return error;
     error = rinfs_rmdir_expected(mount, RINFS_INODE_ROOT,
                                  RINFS_RESTORE_TRANSACTION_NAME, tx,
@@ -35357,7 +37235,7 @@ static int rinfs_restore_transaction_remove_dir(RinFS_Mount* mount,
     record->old_inode = 0u;
     record->map_inode = 0u;
     record->metadata_inode = 0u;
-    return rinfs_sync(mount);
+    return rinfs_sync_internal(mount);
 }
 
 static void rinfs_restore_internal_destroy(
@@ -35492,7 +37370,7 @@ static int rinfs_restore_commit_record(RinFS_Mount* mount,
             rinfs_debug("[RinFS] Restore recovery: apply inode metadata failed\n");
             return error;
         }
-        error = rinfs_sync(mount);
+        error = rinfs_sync_internal(mount);
         if (error != RINFS_OK) {
             rinfs_debug("[RinFS] Restore recovery: sync installed tree failed\n");
             return error;
@@ -35541,7 +37419,7 @@ static int rinfs_restore_commit_record(RinFS_Mount* mount,
         }
         {
             RinFS_Inode root;
-            error = rinfs_inode_read(mount, RINFS_INODE_ROOT, &root);
+            error = rinfs_inode_read_internal(mount, RINFS_INODE_ROOT, &root);
             if (error != RINFS_OK) {
                 rinfs_debug("[RinFS] Restore recovery: read root metadata target failed\n");
                 return error;
@@ -35633,6 +37511,15 @@ int rinfs_restore_transaction_commit(
     int release_error;
     if (error != RINFS_OK) return error;
     error = rinfs_restore_transaction_commit_core(internal);
+    if (error == RINFS_OK) {
+        int barrier_error =
+            rinfs_restore_volume_barrier_clear(internal->mount);
+        if (barrier_error != RINFS_OK) {
+            release_error = rinfs_restore_transaction_operation_end(
+                &operation, 0);
+            return release_error == RINFS_OK ? barrier_error : release_error;
+        }
+    }
     release_error = rinfs_restore_transaction_operation_end(
         &operation, error == RINFS_OK);
     return release_error == RINFS_OK ? error : release_error;
@@ -35662,6 +37549,15 @@ int rinfs_restore_transaction_abort(
     int release_error;
     if (error != RINFS_OK) return error;
     error = rinfs_restore_transaction_abort_core(internal);
+    if (error == RINFS_OK) {
+        int barrier_error =
+            rinfs_restore_volume_barrier_clear(internal->mount);
+        if (barrier_error != RINFS_OK) {
+            release_error = rinfs_restore_transaction_operation_end(
+                &operation, 0);
+            return release_error == RINFS_OK ? barrier_error : release_error;
+        }
+    }
     release_error = rinfs_restore_transaction_operation_end(
         &operation, error == RINFS_OK);
     return release_error == RINFS_OK ? error : release_error;
@@ -35800,6 +37696,7 @@ int rinfs_restore_transaction_mount_recover(RinFS_Mount* mount) {
     RinFS_RestoreInternalScope internal_scope = {0u};
     int error;
     int release_error;
+    int barrier_error;
     if (!mount || !mount->mounted) return RINFS_ERR_INVAL;
     /* A normal read-only mount needs no restore owner gate when the durable
      * marker is absent. Read the checksummed superblock record first; a
@@ -35811,32 +37708,45 @@ int rinfs_restore_transaction_mount_recover(RinFS_Mount* mount) {
         if (error != RINFS_OK) return error;
         return record_present ? RINFS_ERR_ROFS : RINFS_OK;
     }
+    mount_epoch = mount->mount_epoch;
+    if (mount_epoch == 0u) return RINFS_ERR_STALE;
+    error = rinfs_restore_internal_recovery_scope_enter(
+        mount, &internal_scope);
+    if (error != RINFS_OK) return error;
+    error = rinfs_restore_volume_barrier_recovery_begin(mount);
+    if (error != RINFS_OK) {
+        rinfs_restore_internal_scope_leave(&internal_scope);
+        return error;
+    }
     /* The first shared mount performs recovery before publishing its owner
      * row. Its provisional VFS range lease excludes another mount of these
      * sectors until shared_mount_ready is published. */
     if (mount->shared_mapping_base && mount->shared_mount_ready == 0u) {
-        error = rinfs_restore_internal_scope_enter(mount, &internal_scope);
-        if (error != RINFS_OK) return error;
         error = rinfs_restore_transaction_mount_recover_retry(mount);
+        barrier_error = rinfs_restore_volume_barrier_recovery_finish(
+            mount, error == RINFS_OK);
         rinfs_restore_internal_scope_leave(&internal_scope);
-        return error;
+        return barrier_error == RINFS_OK ? error : barrier_error;
     }
-    mount_epoch = mount->mount_epoch;
-    if (mount_epoch == 0u) return RINFS_ERR_STALE;
     error = rinfs_restore_mount_recovery_begin(mount, mount_epoch);
-    if (error != RINFS_OK) return error;
-    error = rinfs_restore_internal_scope_enter(mount, &internal_scope);
     if (error != RINFS_OK) {
-        int release_error = rinfs_restore_mount_recovery_end(
-            mount, mount_epoch);
-        return release_error == RINFS_OK ? error : release_error;
+        barrier_error = rinfs_restore_volume_barrier_recovery_finish(
+            mount, 0);
+        rinfs_restore_internal_scope_leave(&internal_scope);
+        return barrier_error == RINFS_OK ? error : barrier_error;
     }
     error = rinfs_restore_transaction_mount_recover_retry(mount);
     release_error = rinfs_restore_mount_recovery_end(mount, mount_epoch);
+    barrier_error = rinfs_restore_volume_barrier_recovery_finish(
+        mount, error == RINFS_OK && release_error == RINFS_OK);
     rinfs_restore_internal_scope_leave(&internal_scope);
     if (release_error != RINFS_OK) {
         rinfs_mount_force_readonly(mount);
         return release_error;
+    }
+    if (barrier_error != RINFS_OK) {
+        rinfs_mount_force_readonly(mount);
+        return barrier_error;
     }
     return error;
 }
@@ -35851,6 +37761,7 @@ int rinfs_restore_transaction_begin(RinFS_Mount* mount,
     uint64_t existing = 0u;
     uint32_t handle_token = 0u;
     int present = 0;
+    int clear_volume_barrier_on_failure = 0;
     int error;
     if (!mount || !mount->mounted || mount->mount_epoch == 0u ||
         !transaction || !staging_root_inode_out)
@@ -35864,13 +37775,21 @@ int rinfs_restore_transaction_begin(RinFS_Mount* mount,
     error = rinfs_restore_transaction_reserve(
         mount, mount->mount_epoch, transaction, &handle_token);
     if (error != RINFS_OK) return error;
-    error = rinfs_restore_internal_scope_enter(mount, &internal_scope);
+    error = rinfs_restore_volume_barrier_begin(mount);
     if (error != RINFS_OK) {
         int release_error = rinfs_restore_transaction_reservation_abort(
             transaction, handle_token);
         return release_error == RINFS_OK ? error : release_error;
     }
-    error = rinfs_sync(mount);
+    error = rinfs_restore_internal_scope_enter(mount, &internal_scope);
+    if (error != RINFS_OK) {
+        int release_error = rinfs_restore_transaction_reservation_abort(
+            transaction, handle_token);
+        /* Keep the volume fenced: scope setup failed before the durable
+         * marker could be inspected, so a prior recovery marker is possible. */
+        return release_error == RINFS_OK ? error : release_error;
+    }
+    error = rinfs_sync_internal(mount);
     if (error != RINFS_OK) goto preflight_failed;
     error = rinfs_restore_page_cache_quiesce(mount, 0);
     if (error != RINFS_OK) {
@@ -35879,6 +37798,10 @@ int rinfs_restore_transaction_begin(RinFS_Mount* mount,
     }
     error = rinfs_restore_record_load(mount, &record, &present);
     if (error != RINFS_OK) goto preflight_failed;
+    clear_volume_barrier_on_failure =
+        present == 0 &&
+        (mount->sb.s_incompat_features &
+         RINFS_FEATURE_INCOMPAT_RESTORE_PENDING) == 0u;
     if (present || (mount->sb.s_incompat_features &
                     RINFS_FEATURE_INCOMPAT_RESTORE_PENDING) != 0u) {
         error = RINFS_ERR_PENDING;
@@ -35955,6 +37878,13 @@ preflight_failed:
             return release_error;
         }
     }
+    if (clear_volume_barrier_on_failure) {
+        int barrier_error = rinfs_restore_volume_barrier_clear(mount);
+        if (barrier_error != RINFS_OK) {
+            rinfs_restore_internal_scope_leave(&internal_scope);
+            return barrier_error;
+        }
+    }
     rinfs_restore_internal_scope_leave(&internal_scope);
     return error;
 
@@ -35970,6 +37900,8 @@ failed:
         if (cleanup_error != RINFS_OK) {
             rinfs_mount_force_readonly(mount);
             error = cleanup_error;
+        } else {
+            clear_volume_barrier_on_failure = 1;
         }
     }
     rinfs_memset(internal, 0, sizeof(*internal));
@@ -35980,6 +37912,13 @@ failed:
         if (release_error != RINFS_OK) {
             rinfs_restore_internal_scope_leave(&internal_scope);
             return release_error;
+        }
+    }
+    if (clear_volume_barrier_on_failure) {
+        int barrier_error = rinfs_restore_volume_barrier_clear(mount);
+        if (barrier_error != RINFS_OK) {
+            rinfs_restore_internal_scope_leave(&internal_scope);
+            return barrier_error;
         }
     }
     rinfs_restore_internal_scope_leave(&internal_scope);
@@ -36148,7 +38087,7 @@ static int rinfs_restore_transaction_set_inode_metadata_core(
         internal->record.metadata_entries >
             UINT64_MAX / sizeof(metadata))
         return RINFS_ERR_INVAL;
-    error = rinfs_inode_read(internal->mount, inode_number, &inode);
+    error = rinfs_inode_read_internal(internal->mount, inode_number, &inode);
     if (error != RINFS_OK) return error;
     if (inode.i_generation == 0u ||
         ((inode.i_mode >> 12u) & 0x0fu) != ((mode >> 12u) & 0x0fu))
@@ -36561,15 +38500,19 @@ int rinfs_unlink_entry_expected(RinFS_Mount* mount, uint64_t parent_ino,
                                 uint64_t expected_inode,
                                 uint32_t expected_generation) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_QuotaOperation quota_operation = {0};
     int error;
     if (!mount || !name || parent_ino == 0u || parent_generation == 0u ||
         expected_inode == 0u || expected_generation == 0u)
         return RINFS_ERR_INVAL;
     error = rinfs_mount_operation_scope_begin(mount, &operation);
     if (error != RINFS_OK) return error;
-    error = rinfs_unlink_entry_expected_unscoped(
-        mount, parent_ino, parent_generation, name, expected_inode,
-        expected_generation);
+    error = rinfs_quota_operation_lock(mount, &quota_operation);
+    if (error == RINFS_OK)
+        error = rinfs_unlink_entry_expected_unscoped(
+            mount, parent_ino, parent_generation, name, expected_inode,
+            expected_generation);
+    error = rinfs_quota_operation_end(&quota_operation, error);
     return rinfs_mount_operation_scope_finish(&operation, error);
 }
 
@@ -36578,15 +38521,19 @@ int rinfs_rmdir_entry_expected(RinFS_Mount* mount, uint64_t parent_ino,
                                uint64_t expected_inode,
                                uint32_t expected_generation) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_QuotaOperation quota_operation = {0};
     int error;
     if (!mount || !name || parent_ino == 0u || parent_generation == 0u ||
         expected_inode == 0u || expected_generation == 0u)
         return RINFS_ERR_INVAL;
     error = rinfs_mount_operation_scope_begin(mount, &operation);
     if (error != RINFS_OK) return error;
-    error = rinfs_rmdir_entry_expected_unscoped(
-        mount, parent_ino, parent_generation, name, expected_inode,
-        expected_generation);
+    error = rinfs_quota_operation_lock(mount, &quota_operation);
+    if (error == RINFS_OK)
+        error = rinfs_rmdir_entry_expected_unscoped(
+            mount, parent_ino, parent_generation, name, expected_inode,
+            expected_generation);
+    error = rinfs_quota_operation_end(&quota_operation, error);
     return rinfs_mount_operation_scope_finish(&operation, error);
 }
 
@@ -36671,6 +38618,7 @@ int rinfs_symlink_owned_operation_token(
 int rinfs_close_with_disposition(RinFS_File* file, int* consumed_out,
                                  int* retryable_out) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
     RinFS_Mount* mount;
     int error;
     if (!file || !consumed_out || !retryable_out)
@@ -36684,14 +38632,20 @@ int rinfs_close_with_disposition(RinFS_File* file, int* consumed_out,
             file, consumed_out, retryable_out);
     error = rinfs_mount_operation_scope_begin(mount, &operation);
     if (error != RINFS_OK) return error;
+    error = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (error != RINFS_OK)
+        return rinfs_mount_operation_scope_finish(&operation, error);
     error = rinfs_close_with_disposition_unscoped(
         file, consumed_out, retryable_out);
+    error = (int)rinfs_volume_operation_scope_finish_mutation(
+        &volume_operation, error);
     return rinfs_mount_operation_scope_finish(&operation, error);
 }
 
 int rinfs_closedir_with_disposition(RinFS_Dir* dir, int* consumed_out,
                                     int* retryable_out) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
     RinFS_Mount* mount;
     int error;
     if (!dir || !consumed_out || !retryable_out)
@@ -36705,16 +38659,41 @@ int rinfs_closedir_with_disposition(RinFS_Dir* dir, int* consumed_out,
             dir, consumed_out, retryable_out);
     error = rinfs_mount_operation_scope_begin(mount, &operation);
     if (error != RINFS_OK) return error;
+    error = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (error != RINFS_OK)
+        return rinfs_mount_operation_scope_finish(&operation, error);
     error = rinfs_closedir_with_disposition_unscoped(
         dir, consumed_out, retryable_out);
+    error = (int)rinfs_volume_operation_scope_finish_mutation(
+        &volume_operation, error);
     return rinfs_mount_operation_scope_finish(&operation, error);
 }
 
-/* Gate direct mount APIs for their complete call, not only at their first
- * block/cache access. A restore claim uses the same content lock and waits
- * for these scopes to drain before it may replace inode or namespace state. */
-#define RINFS_MOUNT_SCOPE_WRAPPER(name, unscoped, parameters, arguments) \
+#define RINFS_VOLUME_MUTATION_SCOPE_WRAPPER(name, unscoped, parameters, \
+                                             arguments)                     \
     int name parameters {                                                   \
+        RinFS_MountOperationScope operation = {0};                         \
+        RinFS_VolumeOperationScope volume_operation = {0};                 \
+        int error;                                                          \
+        if (!mount || !mount->mounted)                                       \
+            return unscoped arguments;                                     \
+        error = rinfs_mount_operation_scope_begin(mount, &operation);      \
+        if (error != RINFS_OK) return error;                               \
+        error = rinfs_volume_operation_scope_begin(                       \
+            mount, &volume_operation);                                     \
+        if (error != RINFS_OK)                                             \
+            return rinfs_mount_operation_scope_finish(&operation, error);  \
+        error = unscoped arguments;                                         \
+        error = (int)rinfs_volume_operation_scope_finish_mutation(         \
+            &volume_operation, error);                                     \
+        return rinfs_mount_operation_scope_finish(&operation, error);      \
+    }
+
+/* Internal low-level calls retain their mount lifetime scope without
+ * reacquiring the volume gate; public direct calls gate at their API boundary. */
+#define RINFS_MOUNT_SCOPED_INTERNAL_WRAPPER(name, unscoped, parameters, \
+                                              arguments)                    \
+    static int name parameters {                                           \
         RinFS_MountOperationScope operation = {0};                         \
         int error;                                                          \
         if (!mount || !mount->mounted)                                       \
@@ -36725,6 +38704,30 @@ int rinfs_closedir_with_disposition(RinFS_Dir* dir, int* consumed_out,
         return rinfs_mount_operation_scope_finish(&operation, error);      \
     }
 
+RINFS_MOUNT_SCOPED_INTERNAL_WRAPPER(
+    rinfs_block_read_internal, rinfs_block_read_unscoped,
+    (RinFS_Mount* mount, uint64_t block, void* buf), (mount, block, buf))
+RINFS_MOUNT_SCOPED_INTERNAL_WRAPPER(
+    rinfs_block_alloc_internal, rinfs_block_alloc_unscoped,
+    (RinFS_Mount* mount, uint64_t* block), (mount, block))
+RINFS_MOUNT_SCOPED_INTERNAL_WRAPPER(
+    rinfs_block_free_internal, rinfs_block_free_unscoped,
+    (RinFS_Mount* mount, uint64_t block), (mount, block))
+RINFS_MOUNT_SCOPED_INTERNAL_WRAPPER(
+    rinfs_inode_read_internal, rinfs_inode_read_unscoped,
+    (RinFS_Mount* mount, uint64_t ino, RinFS_Inode* inode),
+    (mount, ino, inode))
+RINFS_MOUNT_SCOPED_INTERNAL_WRAPPER(
+    rinfs_inode_write_internal, rinfs_inode_write_unscoped,
+    (RinFS_Mount* mount, uint64_t ino, const RinFS_Inode* inode),
+    (mount, ino, inode))
+RINFS_MOUNT_SCOPED_INTERNAL_WRAPPER(
+    rinfs_inode_alloc_internal, rinfs_inode_alloc_unscoped,
+    (RinFS_Mount* mount, uint64_t* ino), (mount, ino))
+RINFS_MOUNT_SCOPED_INTERNAL_WRAPPER(
+    rinfs_inode_free_internal, rinfs_inode_free_unscoped,
+    (RinFS_Mount* mount, uint64_t ino), (mount, ino))
+
 static void rinfs_block_read_output_clear(RinFS_Mount* mount, void* buf) {
     if (mount && buf && mount->sb.s_block_size != 0u &&
         mount->sb.s_block_size <= RINFS_MAX_BLOCK_SIZE)
@@ -36733,6 +38736,7 @@ static void rinfs_block_read_output_clear(RinFS_Mount* mount, void* buf) {
 
 int rinfs_block_read(RinFS_Mount* mount, uint64_t block, void* buf) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
     int error;
     rinfs_block_read_output_clear(mount, buf);
     if (!mount || !mount->mounted) {
@@ -36745,18 +38749,27 @@ int rinfs_block_read(RinFS_Mount* mount, uint64_t block, void* buf) {
         rinfs_block_read_output_clear(mount, buf);
         return error;
     }
+    error = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (error != RINFS_OK) {
+        error = rinfs_mount_operation_scope_finish(&operation, error);
+        rinfs_block_read_output_clear(mount, buf);
+        return error;
+    }
     error = rinfs_block_read_unscoped(mount, block, buf);
+    error = (int)rinfs_volume_operation_scope_finish(
+        &volume_operation, error);
     error = rinfs_mount_operation_scope_finish(&operation, error);
     if (error != RINFS_OK) rinfs_block_read_output_clear(mount, buf);
     return error;
 }
 
-RINFS_MOUNT_SCOPE_WRAPPER(
+RINFS_VOLUME_MUTATION_SCOPE_WRAPPER(
     rinfs_block_write, rinfs_block_write_unscoped,
     (RinFS_Mount* mount, uint64_t block, const void* buf),
     (mount, block, buf))
 int rinfs_block_alloc(RinFS_Mount* mount, uint64_t* block) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
     int error;
     if (block) *block = 0u;
     if (!mount || !mount->mounted) {
@@ -36766,17 +38779,26 @@ int rinfs_block_alloc(RinFS_Mount* mount, uint64_t* block) {
     }
     error = rinfs_mount_operation_scope_begin(mount, &operation);
     if (error != RINFS_OK) return error;
+    error = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (error != RINFS_OK) {
+        error = rinfs_mount_operation_scope_finish(&operation, error);
+        if (error != RINFS_OK && block) *block = 0u;
+        return error;
+    }
     error = rinfs_block_alloc_unscoped(mount, block);
+    error = (int)rinfs_volume_operation_scope_finish_mutation(
+        &volume_operation, error);
     error = rinfs_mount_operation_scope_finish(&operation, error);
     if (error != RINFS_OK && block) *block = 0u;
     return error;
 }
 
-RINFS_MOUNT_SCOPE_WRAPPER(
+RINFS_VOLUME_MUTATION_SCOPE_WRAPPER(
     rinfs_block_free, rinfs_block_free_unscoped,
     (RinFS_Mount* mount, uint64_t block), (mount, block))
 int rinfs_inode_read(RinFS_Mount* mount, uint64_t ino, RinFS_Inode* inode) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
     int error;
     if (inode) rinfs_memset(inode, 0, sizeof(*inode));
     if (!mount || !mount->mounted) {
@@ -36787,7 +38809,16 @@ int rinfs_inode_read(RinFS_Mount* mount, uint64_t ino, RinFS_Inode* inode) {
     }
     error = rinfs_mount_operation_scope_begin(mount, &operation);
     if (error != RINFS_OK) return error;
+    error = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (error != RINFS_OK) {
+        error = rinfs_mount_operation_scope_finish(&operation, error);
+        if (error != RINFS_OK && inode)
+            rinfs_memset(inode, 0, sizeof(*inode));
+        return error;
+    }
     error = rinfs_inode_read_unscoped(mount, ino, inode);
+    error = (int)rinfs_volume_operation_scope_finish(
+        &volume_operation, error);
     error = rinfs_mount_operation_scope_finish(&operation, error);
     if (error != RINFS_OK && inode)
         rinfs_memset(inode, 0, sizeof(*inode));
@@ -36797,12 +38828,21 @@ int rinfs_inode_read(RinFS_Mount* mount, uint64_t ino, RinFS_Inode* inode) {
 int rinfs_inode_read_cached(RinFS_Mount* mount, uint64_t ino,
                             RinFS_Inode* inode) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
     int error;
     if (inode != NULL) rinfs_memset(inode, 0, sizeof(*inode));
     if (!mount || !mount->mounted || !inode) return RINFS_ERR_INVAL;
     error = rinfs_mount_operation_scope_begin(mount, &operation);
     if (error != RINFS_OK) return error;
+    error = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (error != RINFS_OK) {
+        error = rinfs_mount_operation_scope_finish(&operation, error);
+        if (error != RINFS_OK) rinfs_memset(inode, 0, sizeof(*inode));
+        return error;
+    }
     error = rinfs_inode_read_cached_unscoped(mount, ino, inode);
+    error = (int)rinfs_volume_operation_scope_finish(
+        &volume_operation, error);
     error = rinfs_mount_operation_scope_finish_cached(&operation, error);
     if (error != RINFS_OK) rinfs_memset(inode, 0, sizeof(*inode));
     return error;
@@ -36841,12 +38881,38 @@ int rinfs_operation_owner_token_get(RinFS_Mount* mount,
     return 1;
 }
 
-RINFS_MOUNT_SCOPE_WRAPPER(
-    rinfs_inode_write, rinfs_inode_write_unscoped,
-    (RinFS_Mount* mount, uint64_t ino, const RinFS_Inode* inode),
-    (mount, ino, inode))
+int rinfs_inode_write(RinFS_Mount* mount, uint64_t ino,
+                      const RinFS_Inode* inode) {
+    RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
+    RinFS_Inode current;
+    RinFS_Inode candidate;
+    int error;
+    if (inode == NULL) return RINFS_ERR_INVAL;
+    if (!mount || !mount->mounted)
+        return rinfs_inode_write_unscoped(mount, ino, inode);
+    candidate = *inode;
+    error = rinfs_mount_operation_scope_begin(mount, &operation);
+    if (error != RINFS_OK) return error;
+    error = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (error != RINFS_OK)
+        return rinfs_mount_operation_scope_finish(&operation, error);
+    error = rinfs_restore_operation_gate_check(mount);
+    if (error == RINFS_OK) error = rinfs_mount_prepare_write(mount);
+    if (error == RINFS_OK)
+        error = rinfs_inode_read_unscoped(mount, ino, &current);
+    if (error == RINFS_OK)
+        error = rinfs_quota_inode_write_reserve_locked(
+            mount, &current, &candidate);
+    if (error == RINFS_OK)
+        error = rinfs_inode_write_unscoped(mount, ino, &candidate);
+    error = (int)rinfs_volume_operation_scope_finish_mutation(
+        &volume_operation, error);
+    return rinfs_mount_operation_scope_finish(&operation, error);
+}
 int rinfs_inode_alloc(RinFS_Mount* mount, uint64_t* ino) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
     int error;
     if (ino) *ino = 0u;
     if (!mount || !mount->mounted) {
@@ -36856,18 +38922,27 @@ int rinfs_inode_alloc(RinFS_Mount* mount, uint64_t* ino) {
     }
     error = rinfs_mount_operation_scope_begin(mount, &operation);
     if (error != RINFS_OK) return error;
+    error = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (error != RINFS_OK) {
+        error = rinfs_mount_operation_scope_finish(&operation, error);
+        if (error != RINFS_OK && ino) *ino = 0u;
+        return error;
+    }
     error = rinfs_inode_alloc_unscoped(mount, ino);
+    error = (int)rinfs_volume_operation_scope_finish_mutation(
+        &volume_operation, error);
     error = rinfs_mount_operation_scope_finish(&operation, error);
     if (error != RINFS_OK && ino) *ino = 0u;
     return error;
 }
 
-RINFS_MOUNT_SCOPE_WRAPPER(
+RINFS_VOLUME_MUTATION_SCOPE_WRAPPER(
     rinfs_inode_free, rinfs_inode_free_unscoped,
     (RinFS_Mount* mount, uint64_t ino), (mount, ino))
 int rinfs_lookup(RinFS_Mount* mount, uint64_t dir_ino, const char* name,
                  uint64_t* ino) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
     int error;
     if (ino) *ino = 0u;
     if (!mount || !mount->mounted) {
@@ -36877,7 +38952,15 @@ int rinfs_lookup(RinFS_Mount* mount, uint64_t dir_ino, const char* name,
     }
     error = rinfs_mount_operation_scope_begin(mount, &operation);
     if (error != RINFS_OK) return error;
+    error = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (error != RINFS_OK) {
+        error = rinfs_mount_operation_scope_finish(&operation, error);
+        if (ino) *ino = 0u;
+        return error;
+    }
     error = rinfs_lookup_unscoped(mount, dir_ino, name, ino);
+    error = (int)rinfs_volume_operation_scope_finish(
+        &volume_operation, error);
     error = rinfs_mount_operation_scope_finish(&operation, error);
     if (error != RINFS_OK && ino) *ino = 0u;
     return error;
@@ -36886,12 +38969,21 @@ int rinfs_lookup(RinFS_Mount* mount, uint64_t dir_ino, const char* name,
 int rinfs_lookup_cached(RinFS_Mount* mount, uint64_t dir_ino,
                         const char* name, uint64_t* ino) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
     int error;
     if (ino != NULL) *ino = 0u;
     if (!mount || !mount->mounted) return RINFS_ERR_INVAL;
     error = rinfs_mount_operation_scope_begin(mount, &operation);
     if (error != RINFS_OK) return error;
+    error = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (error != RINFS_OK) {
+        error = rinfs_mount_operation_scope_finish(&operation, error);
+        if (error != RINFS_OK && ino != NULL) *ino = 0u;
+        return error;
+    }
     error = rinfs_lookup_cached_unscoped(mount, dir_ino, name, ino);
+    error = (int)rinfs_volume_operation_scope_finish(
+        &volume_operation, error);
     error = rinfs_mount_operation_scope_finish_cached(&operation, error);
     if (error != RINFS_OK && ino != NULL) *ino = 0u;
     return error;
@@ -36900,6 +38992,7 @@ int rinfs_lookup_cached(RinFS_Mount* mount, uint64_t dir_ino,
 int rinfs_check_allocation_metadata(RinFS_Mount* mount, uint32_t flags,
                                     RinFS_CheckReport* report) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
     int error;
     if (report) rinfs_memset(report, 0, sizeof(*report));
     if (!mount || !mount->mounted) {
@@ -36911,7 +39004,16 @@ int rinfs_check_allocation_metadata(RinFS_Mount* mount, uint32_t flags,
     }
     error = rinfs_mount_operation_scope_begin(mount, &operation);
     if (error != RINFS_OK) return error;
+    error = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (error != RINFS_OK) {
+        error = rinfs_mount_operation_scope_finish(&operation, error);
+        if (error != RINFS_OK && report)
+            rinfs_memset(report, 0, sizeof(*report));
+        return error;
+    }
     error = rinfs_check_allocation_metadata_unscoped(mount, flags, report);
+    error = (int)rinfs_volume_operation_scope_finish(
+        &volume_operation, error);
     error = rinfs_mount_operation_scope_finish(&operation, error);
     if (error != RINFS_OK && report)
         rinfs_memset(report, 0, sizeof(*report));
@@ -36920,6 +39022,7 @@ int rinfs_check_allocation_metadata(RinFS_Mount* mount, uint32_t flags,
 
 int rinfs_check_full(RinFS_Mount* mount, RinFS_FullCheckReport* report) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
     int error;
     if (report) rinfs_memset(report, 0, sizeof(*report));
     if (!mount || !mount->mounted) {
@@ -36930,7 +39033,16 @@ int rinfs_check_full(RinFS_Mount* mount, RinFS_FullCheckReport* report) {
     }
     error = rinfs_mount_operation_scope_begin(mount, &operation);
     if (error != RINFS_OK) return error;
+    error = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (error != RINFS_OK) {
+        error = rinfs_mount_operation_scope_finish(&operation, error);
+        if (error != RINFS_OK && report)
+            rinfs_memset(report, 0, sizeof(*report));
+        return error;
+    }
     error = rinfs_check_full_unscoped(mount, report);
+    error = (int)rinfs_volume_operation_scope_finish(
+        &volume_operation, error);
     error = rinfs_mount_operation_scope_finish(&operation, error);
     if (error != RINFS_OK && report)
         rinfs_memset(report, 0, sizeof(*report));
@@ -36940,6 +39052,7 @@ int rinfs_check_full(RinFS_Mount* mount, RinFS_FullCheckReport* report) {
 int rinfs_repair_full(RinFS_Mount* mount, uint32_t flags,
                       RinFS_FullCheckReport* report) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
     int error;
     if (report) rinfs_memset(report, 0, sizeof(*report));
     if (!mount || !mount->mounted) {
@@ -36950,25 +39063,38 @@ int rinfs_repair_full(RinFS_Mount* mount, uint32_t flags,
     }
     error = rinfs_mount_operation_scope_begin(mount, &operation);
     if (error != RINFS_OK) return error;
+    error = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (error != RINFS_OK) {
+        error = rinfs_mount_operation_scope_finish(&operation, error);
+        if (error != RINFS_OK && report)
+            rinfs_memset(report, 0, sizeof(*report));
+        return error;
+    }
     error = rinfs_repair_full_unscoped(mount, flags, report);
+    error = (int)rinfs_volume_operation_scope_finish_mutation(
+        &volume_operation, error);
     error = rinfs_mount_operation_scope_finish(&operation, error);
     if (error != RINFS_OK && report)
         rinfs_memset(report, 0, sizeof(*report));
     return error;
 }
-RINFS_MOUNT_SCOPE_WRAPPER(
+RINFS_VOLUME_MUTATION_SCOPE_WRAPPER(
     rinfs_resize, rinfs_resize_unscoped,
     (RinFS_Mount* mount, uint64_t target_blocks),
     (mount, target_blocks))
-RINFS_MOUNT_SCOPE_WRAPPER(
+RINFS_VOLUME_MUTATION_SCOPE_WRAPPER(
     rinfs_sync, rinfs_sync_unscoped, (RinFS_Mount* mount), (mount))
-RINFS_MOUNT_SCOPE_WRAPPER(
+RINFS_MOUNT_SCOPED_INTERNAL_WRAPPER(
+    rinfs_sync_internal, rinfs_sync_unscoped,
+    (RinFS_Mount* mount), (mount))
+RINFS_VOLUME_MUTATION_SCOPE_WRAPPER(
     rinfs_set_volume_name, rinfs_set_volume_name_unscoped,
     (RinFS_Mount* mount, const char* name, uint32_t name_length),
     (mount, name, name_length))
 int rinfs_path_lookup(RinFS_Mount* mount, const char* path, uint64_t* ino,
                       RinFS_Inode* inode) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
     int error;
     if (ino) *ino = 0u;
     if (inode) rinfs_memset(inode, 0, sizeof(*inode));
@@ -36982,7 +39108,16 @@ int rinfs_path_lookup(RinFS_Mount* mount, const char* path, uint64_t* ino,
     }
     error = rinfs_mount_operation_scope_begin(mount, &operation);
     if (error != RINFS_OK) return error;
+    error = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (error != RINFS_OK) {
+        error = rinfs_mount_operation_scope_finish(&operation, error);
+        if (ino) *ino = 0u;
+        if (inode) rinfs_memset(inode, 0, sizeof(*inode));
+        return error;
+    }
     error = rinfs_path_lookup_unscoped(mount, path, ino, inode);
+    error = (int)rinfs_volume_operation_scope_finish(
+        &volume_operation, error);
     error = rinfs_mount_operation_scope_finish(&operation, error);
     if (error != RINFS_OK) {
         if (ino) *ino = 0u;
@@ -36994,6 +39129,7 @@ int rinfs_path_lookup(RinFS_Mount* mount, const char* path, uint64_t* ino,
 int rinfs_path_lookup_nofollow(RinFS_Mount* mount, const char* path,
                                uint64_t* ino, RinFS_Inode* inode) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
     int error;
     if (ino) *ino = 0u;
     if (inode) rinfs_memset(inode, 0, sizeof(*inode));
@@ -37008,7 +39144,16 @@ int rinfs_path_lookup_nofollow(RinFS_Mount* mount, const char* path,
     }
     error = rinfs_mount_operation_scope_begin(mount, &operation);
     if (error != RINFS_OK) return error;
+    error = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (error != RINFS_OK) {
+        error = rinfs_mount_operation_scope_finish(&operation, error);
+        if (ino) *ino = 0u;
+        if (inode) rinfs_memset(inode, 0, sizeof(*inode));
+        return error;
+    }
     error = rinfs_path_lookup_nofollow_unscoped(mount, path, ino, inode);
+    error = (int)rinfs_volume_operation_scope_finish(
+        &volume_operation, error);
     error = rinfs_mount_operation_scope_finish(&operation, error);
     if (error != RINFS_OK) {
         if (ino) *ino = 0u;
@@ -37021,6 +39166,7 @@ int rinfs_path_lookup_resolved(
     RinFS_Mount* mount, const char* path, uint64_t* ino,
     RinFS_Inode* inode, char* resolved_path, uint32_t resolved_path_size) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
     int error;
     if (ino) *ino = 0u;
     if (inode) rinfs_memset(inode, 0, sizeof(*inode));
@@ -37039,8 +39185,19 @@ int rinfs_path_lookup_resolved(
     }
     error = rinfs_mount_operation_scope_begin(mount, &operation);
     if (error != RINFS_OK) return error;
+    error = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (error != RINFS_OK) {
+        error = rinfs_mount_operation_scope_finish(&operation, error);
+        if (ino) *ino = 0u;
+        if (inode) rinfs_memset(inode, 0, sizeof(*inode));
+        if (resolved_path != NULL && resolved_path_size != 0u)
+            resolved_path[0] = '\0';
+        return error;
+    }
     error = rinfs_path_lookup_resolved_unscoped(
         mount, path, ino, inode, resolved_path, resolved_path_size);
+    error = (int)rinfs_volume_operation_scope_finish(
+        &volume_operation, error);
     error = rinfs_mount_operation_scope_finish(&operation, error);
     if (error != RINFS_OK) {
         if (ino) *ino = 0u;
@@ -37053,6 +39210,7 @@ int rinfs_path_lookup_resolved(
 
 int rinfs_stat(RinFS_Mount* mount, const char* path, RinFS_Inode* inode) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
     int error;
     if (inode) rinfs_memset(inode, 0, sizeof(*inode));
     if (!mount || !mount->mounted) {
@@ -37063,15 +39221,36 @@ int rinfs_stat(RinFS_Mount* mount, const char* path, RinFS_Inode* inode) {
     }
     error = rinfs_mount_operation_scope_begin(mount, &operation);
     if (error != RINFS_OK) return error;
+    error = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (error != RINFS_OK) {
+        error = (int)rinfs_mount_operation_scope_finish(&operation, error);
+        if (inode) rinfs_memset(inode, 0, sizeof(*inode));
+        return error;
+    }
     error = rinfs_stat_unscoped(mount, path, inode);
+    error = (int)rinfs_volume_operation_scope_finish(
+        &volume_operation, error);
     error = rinfs_mount_operation_scope_finish(&operation, error);
     if (error != RINFS_OK && inode)
         rinfs_memset(inode, 0, sizeof(*inode));
     return error;
 }
-RINFS_MOUNT_SCOPE_WRAPPER(
-    rinfs_delete_on_close_reap, rinfs_delete_on_close_reap_unscoped,
-    (RinFS_Mount* mount), (mount))
+int rinfs_delete_on_close_reap(RinFS_Mount* mount) {
+    RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
+    int error;
+    if (!mount || !mount->mounted)
+        return rinfs_delete_on_close_reap_unscoped(mount);
+    error = rinfs_mount_operation_scope_begin(mount, &operation);
+    if (error != RINFS_OK) return error;
+    error = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (error != RINFS_OK)
+        return rinfs_mount_operation_scope_finish(&operation, error);
+    error = rinfs_delete_on_close_reap_unscoped(mount);
+    error = (int)rinfs_volume_operation_scope_finish_mutation(
+        &volume_operation, error);
+    return rinfs_mount_operation_scope_finish(&operation, error);
+}
 static void rinfs_readlink_output_clear(char* buf, uint32_t size) {
     uint32_t clear_size = size < RINFS_SYMLINK_MAX
         ? size : RINFS_SYMLINK_MAX;
@@ -37081,6 +39260,7 @@ static void rinfs_readlink_output_clear(char* buf, uint32_t size) {
 int rinfs_readlink(RinFS_Mount* mount, uint64_t ino, char* buf,
                    uint32_t size) {
     RinFS_MountOperationScope operation = {0};
+    RinFS_VolumeOperationScope volume_operation = {0};
     int error;
     rinfs_readlink_output_clear(buf, size);
     if (!mount || !mount->mounted) {
@@ -37090,10 +39270,19 @@ int rinfs_readlink(RinFS_Mount* mount, uint64_t ino, char* buf,
     }
     error = rinfs_mount_operation_scope_begin(mount, &operation);
     if (error != RINFS_OK) return error;
+    error = rinfs_volume_operation_scope_begin(mount, &volume_operation);
+    if (error != RINFS_OK) {
+        error = rinfs_mount_operation_scope_finish(&operation, error);
+        if (error < 0) rinfs_readlink_output_clear(buf, size);
+        return error;
+    }
     error = rinfs_readlink_unscoped(mount, ino, buf, size);
+    error = (int)rinfs_volume_operation_scope_finish(
+        &volume_operation, error);
     error = rinfs_mount_operation_scope_finish(&operation, error);
     if (error < 0) rinfs_readlink_output_clear(buf, size);
     return error;
 }
 
-#undef RINFS_MOUNT_SCOPE_WRAPPER
+#undef RINFS_VOLUME_MUTATION_SCOPE_WRAPPER
+#undef RINFS_MOUNT_SCOPED_INTERNAL_WRAPPER

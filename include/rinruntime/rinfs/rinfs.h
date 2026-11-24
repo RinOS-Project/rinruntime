@@ -797,9 +797,9 @@ struct RinFS_Mount {
     /* Shared-memory intents for interrupted bitmap allocation transactions. */
     void* shared_allocation_recovery_logs;
     volatile uint32_t block_allocation_lock;
-    /* Serializes quota usage snapshots, reservations, and the filesystem
-     * mutation that consumes them. The shared-owner token permits recovery
-     * when a process dies while holding the reservation gate. */
+    /* Retained for RinFS_Mount layout compatibility. Quota operations use a
+     * process-wide volume-keyed gate so independent mounts of this volume
+     * share the same usage snapshot and reservation boundary. */
     volatile uint32_t quota_operation_lock;
     RinFS_QuotaWarningNotifierV1 quota_warning_notifier;
     void* quota_warning_notifier_context;
@@ -885,6 +885,9 @@ struct RinFS_Mount {
      * can distinguish a live owner's count from a stale prior generation. */
     uint64_t           restore_operation_owner_cookies[
                            RINFS_SHARED_OWNER_CAPACITY];
+    /* Last shared-volume cache generation observed while holding the
+     * module-local volume gate. Zero means no coherent observation yet. */
+    uint64_t           volume_cache_generation;
 };
 
 #define RINFS_SHARED_OWNER_LEDGER_ALIGNMENT 16u
@@ -1821,11 +1824,23 @@ int64_t rinfs_tell(RinFS_File* file);
  * file description's current position. */
 int rinfs_truncate(RinFS_File* file, uint64_t size);
 int rinfs_fsync(RinFS_File* file);
-/* Synchronously write back dirty cache pages intersecting [offset, offset +
- * length). A zero length extends through EOF. This does not commit unrelated
- * inode metadata or flush the device cache; use fsync() for that boundary. */
+/* Flush this file's cached data pages and the device write cache without
+ * rewriting filesystem-wide metadata such as the superblock. */
+int rinfs_fdatasync(RinFS_File* file);
+/* Linux sync_file_range data-only range controls. A zero length extends
+ * through EOF. WRITE performs synchronous range writeback; WAIT_BEFORE waits
+ * for matching in-flight writeback without starting new I/O, and WAIT_AFTER
+ * is satisfied before return when WRITE is requested. This does not commit
+ * unrelated inode metadata or flush the device cache; use fsync() for that
+ * boundary. */
+#define RINFS_SYNC_FILE_RANGE_WAIT_BEFORE (1u << 0)
+#define RINFS_SYNC_FILE_RANGE_WRITE       (1u << 1)
+#define RINFS_SYNC_FILE_RANGE_WAIT_AFTER  (1u << 2)
+#define RINFS_SYNC_FILE_RANGE_KNOWN_FLAGS \
+    (RINFS_SYNC_FILE_RANGE_WAIT_BEFORE | RINFS_SYNC_FILE_RANGE_WRITE | \
+     RINFS_SYNC_FILE_RANGE_WAIT_AFTER)
 int rinfs_sync_file_range(RinFS_File* file, uint64_t offset,
-                          uint64_t length);
+                          uint64_t length, uint32_t flags);
 
 /* Directory operations */
 /* Pin and close-reference publication is one transaction. If an error is

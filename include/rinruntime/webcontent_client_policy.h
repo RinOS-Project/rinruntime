@@ -753,6 +753,7 @@ static inline int rin_webcontent_client_webauthn_event_valid(
     if (event == NULL || event->struct_size != sizeof(*event) ||
         event->version != RIN_WEBCONTENT_EXTENSION_ABI_VERSION ||
         event->request_id == 0u || event->navigation_generation == 0u ||
+        event->reserved0 != 0u ||
         !rin_webcontent_client_bytes_zero(event->reserved,
                                           sizeof(event->reserved)))
         return 0;
@@ -846,7 +847,8 @@ static inline int rin_webcontent_client_webauthn_complete_valid(
     if (completion == NULL ||
         completion->struct_size != sizeof(*completion) ||
         completion->version != RIN_WEBCONTENT_EXTENSION_ABI_VERSION ||
-        completion->reserved0 != 0u || completion->flags != 0u ||
+        completion->reserved0 != 0u || completion->reserved1 != 0u ||
+        completion->flags != 0u ||
         completion->request_id == 0u ||
         completion->navigation_generation == 0u ||
         !rin_webcontent_client_bytes_zero(completion->reserved,
@@ -1731,12 +1733,11 @@ static inline int rin_webcontent_client_clipboard_owner_request_valid(
         request->format_count == 0u ||
         request->format_count > RIN_WEBCONTENT_CLIPBOARD_OWNER_MAX_FORMATS ||
         request->format_index != 0u || request->chunk_size != 0u ||
-        request->generation != 0u || request->offset != 0u ||
-        request->format_count >
-            (SIZE_MAX - sizeof(*request)) /
-                sizeof(RinWebContentClipboardOwnerFormatV1))
+        request->generation != 0u || request->offset != 0u)
         return 0;
 
+    /* format_count is capped at 16 above, so this fixed-size array cannot
+     * overflow size_t on either supported target. */
     expected_size = sizeof(*request) +
         (size_t)request->format_count *
             sizeof(RinWebContentClipboardOwnerFormatV1);
