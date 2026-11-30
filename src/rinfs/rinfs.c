@@ -11608,6 +11608,35 @@ static int rinfs_block_write_durable_verified(RinFS_Mount* mount,
     return err;
 }
 
+/* Allocation may start after the reserved region and never inspect bitmap
+ * bits for it. Validate those bits before reusing any block so a damaged
+ * metadata allocation bit cannot be hidden by a later allocation. */
+static int rinfs_reserved_block_bitmap_check(RinFS_Mount* mount,
+                                             uint8_t* bitmap) {
+    const uint64_t bits_per_block =
+        (uint64_t)mount->sb.s_block_size * 8u;
+    const uint64_t reserved_end = rinfs_reserved_data_end(mount);
+    const uint64_t bitmap_blocks =
+        reserved_end / bits_per_block +
+        (reserved_end % bits_per_block != 0u);
+    uint64_t bitmap_index;
+    for (bitmap_index = 0u; bitmap_index < bitmap_blocks; ++bitmap_index) {
+        const uint64_t bitmap_base = bitmap_index * bits_per_block;
+        uint64_t relative;
+        uint64_t relative_end = reserved_end - bitmap_base;
+        int error = rinfs_block_read_internal(
+            mount, mount->sb.s_block_bitmap + bitmap_index, bitmap);
+        if (error != RINFS_OK) return error;
+        if (relative_end > bits_per_block) relative_end = bits_per_block;
+        for (relative = 0u; relative < relative_end; ++relative) {
+            if ((bitmap[relative / 8u] &
+                 (uint8_t)(1u << (relative % 8u))) == 0u)
+                return RINFS_ERR_CORRUPT;
+        }
+    }
+    return RINFS_OK;
+}
+
 /* Allocate a free block */
 static int rinfs_block_alloc_unscoped(RinFS_Mount* mount, uint64_t* block) {
     if (!mount || !mount->mounted || !block) return RINFS_ERR_INVAL;
@@ -11629,6 +11658,12 @@ static int rinfs_block_alloc_unscoped(RinFS_Mount* mount, uint64_t* block) {
     if (mount->sb.s_free_blocks == 0u) {
         return rinfs_block_allocation_unlock_status(
             mount, RINFS_ERR_NOSPC);
+    }
+    {
+        int reserved_error = rinfs_reserved_block_bitmap_check(mount, bitmap);
+        if (reserved_error != RINFS_OK)
+            return rinfs_block_allocation_unlock_status(
+                mount, reserved_error);
     }
 
     /* Search from the boot-local hint, then wrap once. The allocation lock
@@ -38767,6 +38802,25 @@ RINFS_VOLUME_MUTATION_SCOPE_WRAPPER(
     rinfs_block_write, rinfs_block_write_unscoped,
     (RinFS_Mount* mount, uint64_t block, const void* buf),
     (mount, block, buf))
+
+/* The public low-level allocators do not receive an inode or quota subject.
+ * Permit them only while the volume has no configured quota policy. Higher-
+ * level create/write paths use the unscoped allocators after reserving quota
+ * for their known owner. */
+static int rinfs_quota_raw_allocation_guard(RinFS_Mount* mount) {
+    RinFS_QuotaRecordV1* records = NULL;
+    uint32_t record_count = 0u;
+    if ((mount->sb.s_incompat_features &
+         (RINFS_FEATURE_INCOMPAT_DISK_QUOTAS |
+          RINFS_FEATURE_INCOMPAT_QUOTA_INDEX)) == 0u)
+        return RINFS_OK;
+    int error = rinfs_quota_table_load(
+        mount, &records, &record_count, NULL);
+    if (records != NULL) rinfs_free(records);
+    if (error != RINFS_OK) return error;
+    return record_count == 0u ? RINFS_OK : RINFS_ERR_NOT_SUPPORTED;
+}
+
 int rinfs_block_alloc(RinFS_Mount* mount, uint64_t* block) {
     RinFS_MountOperationScope operation = {0};
     RinFS_VolumeOperationScope volume_operation = {0};
@@ -38785,7 +38839,9 @@ int rinfs_block_alloc(RinFS_Mount* mount, uint64_t* block) {
         if (error != RINFS_OK && block) *block = 0u;
         return error;
     }
-    error = rinfs_block_alloc_unscoped(mount, block);
+    error = rinfs_quota_raw_allocation_guard(mount);
+    if (error == RINFS_OK)
+        error = rinfs_block_alloc_unscoped(mount, block);
     error = (int)rinfs_volume_operation_scope_finish_mutation(
         &volume_operation, error);
     error = rinfs_mount_operation_scope_finish(&operation, error);
@@ -38928,7 +38984,9 @@ int rinfs_inode_alloc(RinFS_Mount* mount, uint64_t* ino) {
         if (error != RINFS_OK && ino) *ino = 0u;
         return error;
     }
-    error = rinfs_inode_alloc_unscoped(mount, ino);
+    error = rinfs_quota_raw_allocation_guard(mount);
+    if (error == RINFS_OK)
+        error = rinfs_inode_alloc_unscoped(mount, ino);
     error = (int)rinfs_volume_operation_scope_finish_mutation(
         &volume_operation, error);
     error = rinfs_mount_operation_scope_finish(&operation, error);
