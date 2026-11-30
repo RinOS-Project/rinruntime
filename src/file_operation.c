@@ -269,7 +269,9 @@ int rinruntime_file_operation_path_valid_limit_internal(
                  path[component_start + 1u] == '.')))
                 return 0;
 #ifdef _WIN32
-            if (component_size != 0u &&
+            /* The leading root separator at index 0 has no component to check;
+             * its component_size underflows, so it must not reach path[-1]. */
+            if (index != 0u && component_size != 0u &&
                 (path[index - 1u] == '.' || path[index - 1u] == ' ' ||
                  file_operation_windows_reserved_device_component(
                      path, component_start, component_size)))
@@ -318,11 +320,16 @@ static int file_operation_snapshot_create(
     char* source_storage;
 
     if (entries == 0 || entries_out == 0 || entry_count == 0u ||
-        entry_count > RINRUNTIME_FILE_OPERATION_ENTRY_LIMIT ||
-        (size_t)entry_count > SIZE_MAX / sizeof(*snapshot))
+        entry_count > RINRUNTIME_FILE_OPERATION_ENTRY_LIMIT)
         return -1;
+#if SIZE_MAX < UINT32_MAX
+    if ((size_t)entry_count > SIZE_MAX / sizeof(*snapshot)) return -1;
+#endif
+#if SIZE_MAX < UINT32_MAX
+    /* Only a 32-bit size_t can make entry_count times the element size wrap. */
     if ((size_t)entry_count > SIZE_MAX / sizeof(*source_lengths))
         return -1;
+#endif
     source_lengths = (uint16_t*)malloc(
         (size_t)entry_count * sizeof(*source_lengths));
     if (source_lengths == 0) return -2;
