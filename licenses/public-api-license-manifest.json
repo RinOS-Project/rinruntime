@@ -2537,13 +2537,6 @@
     },
     {
       "repository": "RinRuntime",
-      "sourcePath": "include/rinruntime/rinfs/rinfs.h",
-      "installedPath": "include/rinruntime/rinfs/rinfs.h",
-      "license": "MIT",
-      "licenseSource": "SPDX-License-Identifier"
-    },
-    {
-      "repository": "RinRuntime",
       "sourcePath": "include/rinruntime/rinfs/vfs_open_flags.h",
       "installedPath": "include/rinruntime/rinfs/vfs_open_flags.h",
       "license": "MIT",

@@ -17,7 +17,6 @@
 #include "file_portal_startup.h"
 #include "known_folders.h"
 #include "known_folders.hpp"
-#include "rinfs/rinfs.h"
 #include "safe_save.h"
 #include "storage_health_snapshot_v1.h"
 #include "volume_service.hpp"

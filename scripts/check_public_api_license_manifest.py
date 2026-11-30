@@ -19,6 +19,7 @@ RUNTIME_TARGET_ONLY_HEADERS = {
     "include/rinruntime/pe_loader.h",
     "include/rinruntime/rin_cursor.h",
     "include/rinruntime/wincompat_image_bmp.h",
+    "include/rinruntime/rinfs/rinfs.h",
 }
 SPDX_RE = re.compile(r"SPDX-License-Identifier:\s*([A-Za-z0-9.+-]+)")
 LICENSE_URLS = {

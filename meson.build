@@ -157,7 +157,7 @@ runtime = library('RinRuntime', runtime_sources, include_directories: inc,
 runtime_dep = declare_dependency(link_with: runtime, include_directories: inc,
                                  dependencies: runtime_deps,
                                  link_args: runtime_link_args)
-rinruntime_header_excludes = ['pe_loader.h', 'rin_cursor.h', 'wincompat_image_bmp.h']
+rinruntime_header_excludes = ['pe_loader.h', 'rin_cursor.h', 'wincompat_image_bmp.h', 'rinfs.h']
 if host_machine.system() == 'windows'
   # These headers expose POSIX-only implementations omitted from the Windows
   # library target. Do not publish declarations that installed consumers
