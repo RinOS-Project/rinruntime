@@ -1,26 +1,31 @@
 {
   "include/rinruntime/abi_feature_manifest.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/abi_policy.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/abi_symbol_policy.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/accessibility.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/accessibility_bridge.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
@@ -37,106 +42,127 @@
       "rin_accessibility_service_client_request_action",
       "rin_accessibility_service_client_revoke"
     ],
+    "defined_in_header": [],
     "status": "defined",
     "undefined_in_runtime": []
   },
   "include/rinruntime/accessibility_wire.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/application.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/application_data.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/application_data_lifecycle.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/application_metadata.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/application_metadata_catalog.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/application_metadata_catalog_json.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/application_metadata_json.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/archive.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/archive_7z.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/archive_container.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/archive_deflate.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/archive_gzip.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/archive_policy.h": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/archive_tar.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/archive_targz.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/archive_xz.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/archive_zip.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/audio_policy.h": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/backup_archive.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
@@ -155,11 +181,13 @@
       "rinruntime_backup_status_from_manifest",
       "rinruntime_backup_status_unconfigured"
     ],
+    "defined_in_header": [],
     "status": "defined",
     "undefined_in_runtime": []
   },
   "include/rinruntime/cancellation.h": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
@@ -175,26 +203,31 @@
       "rinruntime_clipboard_set",
       "rinruntime_clipboard_set_formats_v1"
     ],
+    "defined_in_header": [],
     "status": "defined",
     "undefined_in_runtime": []
   },
   "include/rinruntime/compositor_gui.h": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/context_menu.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/controls.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/core.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
@@ -202,6 +235,7 @@
     "declared": [
       "rinruntime_crash_summary_validate"
     ],
+    "defined_in_header": [],
     "status": "defined",
     "undefined_in_runtime": []
   },
@@ -213,16 +247,19 @@
       "rin_crash_consent_request",
       "rin_crash_consent_take"
     ],
+    "defined_in_header": [],
     "status": "defined",
     "undefined_in_runtime": []
   },
   "include/rinruntime/crash_pending_dump_cleanup.h": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/crash_pending_minidumps.h": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
@@ -233,10 +270,9 @@
       "rinruntime_crash_service_read_summary_with_consent",
       "rinruntime_crash_service_register_recovery"
     ],
-    "status": "undefined",
-    "undefined_in_runtime": [
-      "rinruntime_crash_service_read_summary_with_consent"
-    ]
+    "defined_in_header": [],
+    "status": "defined",
+    "undefined_in_runtime": []
   },
   "include/rinruntime/crypt/header.h": {
     "declared": [
@@ -245,11 +281,13 @@
       "rin_crypt_header_format_initial_v2",
       "rin_crypt_header_validate"
     ],
+    "defined_in_header": [],
     "status": "defined",
     "undefined_in_runtime": []
   },
   "include/rinruntime/crypt/integrity.h": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
@@ -263,6 +301,7 @@
       "rin_crypt_keyslot_provider_init",
       "rin_crypt_keyslot_validate_v1"
     ],
+    "defined_in_header": [],
     "status": "defined",
     "undefined_in_runtime": []
   },
@@ -275,6 +314,7 @@
       "rin_crypt_recovery_keyslot_pair_format_and_seal_v1",
       "rin_crypt_recovery_keyslot_pair_format_v1"
     ],
+    "defined_in_header": [],
     "status": "defined",
     "undefined_in_runtime": []
   },
@@ -283,6 +323,7 @@
       "rin_crypt_tpm_auto_unlock_config_valid",
       "rin_crypt_tpm_policy_reference"
     ],
+    "defined_in_header": [],
     "status": "defined",
     "undefined_in_runtime": []
   },
@@ -297,6 +338,7 @@
       "rin_crypt_tpm_descriptor_record_valid",
       "rin_crypt_tpm_descriptor_scope_valid"
     ],
+    "defined_in_header": [],
     "status": "defined",
     "undefined_in_runtime": []
   },
@@ -307,71 +349,85 @@
       "rin_crypt_session_close",
       "rin_crypt_session_open"
     ],
+    "defined_in_header": [],
     "status": "defined",
     "undefined_in_runtime": []
   },
   "include/rinruntime/cursor.h": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/cxx_compat.h": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/detail/drag_drop_owner_protocol.h": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/device_manifest.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/device_manifest_json.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/display_policy.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/display_topology_policy.h": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/dns_transport.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/dns_wire.h": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/download_policy.h": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/download_range_transport.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/download_resume.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/drag_drop.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
@@ -391,6 +447,7 @@
       "rinruntime_drag_drop_source_result_v1",
       "rinruntime_drag_drop_update_v1"
     ],
+    "defined_in_header": [],
     "status": "defined",
     "undefined_in_runtime": []
   },
@@ -400,36 +457,43 @@
       "rinruntime_file_portal_durable_open",
       "rinruntime_file_portal_settings_list"
     ],
+    "defined_in_header": [],
     "status": "defined",
     "undefined_in_runtime": []
   },
   "include/rinruntime/event.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/event_loop.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/event_loop_poll.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/event_loop_rin.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/events.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/file_associations.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
@@ -462,6 +526,7 @@
       "rinruntime_file_chooser_status_decode",
       "rinruntime_file_chooser_status_encode"
     ],
+    "defined_in_header": [],
     "status": "defined",
     "undefined_in_runtime": []
   },
@@ -479,6 +544,7 @@
       "rinruntime_file_operation_start",
       "rinruntime_file_operation_start_replace_undo"
     ],
+    "defined_in_header": [],
     "status": "defined",
     "undefined_in_runtime": []
   },
@@ -496,6 +562,7 @@
       "rinruntime_file_operation_service_submit",
       "rinruntime_file_operation_service_undo"
     ],
+    "defined_in_header": [],
     "status": "defined",
     "undefined_in_runtime": []
   },
@@ -503,6 +570,7 @@
     "declared": [
       "rinruntime_file_portal_open"
     ],
+    "defined_in_header": [],
     "status": "defined",
     "undefined_in_runtime": []
   },
@@ -511,6 +579,7 @@
       "rinruntime_file_portal_startup_acknowledge",
       "rinruntime_file_portal_startup_take"
     ],
+    "defined_in_header": [],
     "status": "defined",
     "undefined_in_runtime": []
   },
@@ -519,6 +588,7 @@
       "rin_firewall_application_context_apply",
       "rin_firewall_application_context_valid"
     ],
+    "defined_in_header": [],
     "status": "defined",
     "undefined_in_runtime": []
   },
@@ -527,6 +597,7 @@
       "rin_firewall_conntrack_snapshot_query",
       "rin_firewall_conntrack_snapshot_query_v2"
     ],
+    "defined_in_header": [],
     "status": "defined",
     "undefined_in_runtime": []
   },
@@ -535,6 +606,7 @@
       "rin_firewall_namespace_policy_remove_defaults",
       "rin_firewall_namespace_policy_set_default_action"
     ],
+    "defined_in_header": [],
     "status": "defined",
     "undefined_in_runtime": []
   },
@@ -546,6 +618,7 @@
       "rin_firewall_profile_table_init",
       "rin_firewall_profile_table_validate"
     ],
+    "defined_in_header": [],
     "status": "defined",
     "undefined_in_runtime": []
   },
@@ -555,11 +628,13 @@
       "rin_firewall_evaluate_indexed_uncounted",
       "rin_firewall_rule_index_build"
     ],
+    "defined_in_header": [],
     "status": "defined",
     "undefined_in_runtime": []
   },
   "include/rinruntime/firewall_service_protocol.h": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
@@ -567,16 +642,19 @@
     "declared": [
       "rinruntime_frame_copy_v1"
     ],
+    "defined_in_header": [],
     "status": "defined",
     "undefined_in_runtime": []
   },
   "include/rinruntime/generated/rin_private_syscall_power_layout.h": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/json_input_alias.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
@@ -587,116 +665,139 @@
       "rinruntime_known_folder_current",
       "rinruntime_known_folder_resolve"
     ],
+    "defined_in_header": [],
     "status": "defined",
     "undefined_in_runtime": []
   },
   "include/rinruntime/known_folders.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/layout.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/layout_direction.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/media.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/media_aac.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/media_avi.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/media_flac.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/media_flac_decode.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/media_matroska.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/media_mp4.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/media_opus.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/media_opus_packet.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/media_pcm.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/media_vorbis.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/media_vorbis_codebook.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/media_vorbis_floor1_curve.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/media_vorbis_huffman.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/media_vorbis_imdct.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/media_vorbis_setup.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/media_vorbis_setup_header.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/media_vorbis_window.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/netif_addrconfig_policy.h": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
@@ -707,36 +808,43 @@
       "rin_netif_identity_revoke",
       "rin_netif_identity_snapshot"
     ],
+    "defined_in_header": [],
     "status": "defined",
     "undefined_in_runtime": []
   },
   "include/rinruntime/netif_policy.h": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/package_metadata.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/package_metadata_catalog.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/package_metadata_catalog_json.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/package_metadata_json.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/path.h": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
@@ -762,8 +870,7 @@
       "pe_unload",
       "pe_validate_image"
     ],
-    "status": "undefined",
-    "undefined_in_runtime": [
+    "defined_in_header": [
       "pe_dll_attach",
       "pe_dll_detach",
       "pe_error_string",
@@ -783,7 +890,9 @@
       "pe_load64_ex_at",
       "pe_unload",
       "pe_validate_image"
-    ]
+    ],
+    "status": "defined-in-header-guard",
+    "undefined_in_runtime": []
   },
   "include/rinruntime/performance_trace.h": {
     "declared": [
@@ -792,21 +901,25 @@
       "rinruntime_performance_trace_submit_compositor_handshake",
       "rinruntime_performance_trace_submit_latency"
     ],
+    "defined_in_header": [],
     "status": "defined",
     "undefined_in_runtime": []
   },
   "include/rinruntime/permission_prompt.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/permission_revocation.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/piece_table.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
@@ -814,6 +927,7 @@
     "declared": [
       "rinruntime_poll_wait"
     ],
+    "defined_in_header": [],
     "status": "defined",
     "undefined_in_runtime": []
   },
@@ -823,11 +937,13 @@
       "rinruntime_portal_request_validate",
       "rinruntime_portal_token_validate"
     ],
+    "defined_in_header": [],
     "status": "defined",
     "undefined_in_runtime": []
   },
   "include/rinruntime/presentation.h": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
@@ -836,6 +952,7 @@
       "rinruntime_pty_close",
       "rinruntime_pty_open"
     ],
+    "defined_in_header": [],
     "status": "defined",
     "undefined_in_runtime": []
   },
@@ -846,31 +963,37 @@
       "rinruntime_video_decode_frame_v1",
       "rinruntime_video_decode_frame_with_options_v1"
     ],
+    "defined_in_header": [],
     "status": "defined",
     "undefined_in_runtime": []
   },
   "include/rinruntime/render_context.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/requestserver_tls_client_certificate_policy.h": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/requestserver_upload_body_policy.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/resolved_async_status_policy.h": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/resolved_search_policy.h": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
@@ -879,61 +1002,73 @@
       "rin_aes_siv_cmac_256_open",
       "rin_aes_siv_cmac_256_seal"
     ],
+    "defined_in_header": [],
     "status": "defined",
     "undefined_in_runtime": []
   },
   "include/rinruntime/rin_app.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/rin_app_activity.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/rin_app_application.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/rin_app_documents.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/rin_app_effects.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/rin_app_forms.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/rin_app_printing.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/rin_app_printing_layout.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/rin_app_system.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/rin_app_ui.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/rin_app_widgets.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
@@ -998,6 +1133,7 @@
       "rin_audio_service_system_notification_tone",
       "rin_audio_service_test_tone"
     ],
+    "defined_in_header": [],
     "status": "defined",
     "undefined_in_runtime": []
   },
@@ -1006,11 +1142,13 @@
       "rin_capture_chunk_v1_is_valid",
       "rin_capture_transport_profile_v1_is_valid"
     ],
+    "defined_in_header": [],
     "status": "defined",
     "undefined_in_runtime": []
   },
   "include/rinruntime/rin_capture_transport.h": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
@@ -1020,6 +1158,7 @@
       "rin_certificate_revocation_policy_valid",
       "rin_certificate_revocation_validate"
     ],
+    "defined_in_header": [],
     "status": "defined",
     "undefined_in_runtime": []
   },
@@ -1028,21 +1167,25 @@
       "rin_certificate_revocation_cache_lookup",
       "rin_certificate_revocation_cache_put"
     ],
+    "defined_in_header": [],
     "status": "defined",
     "undefined_in_runtime": []
   },
   "include/rinruntime/rin_compositor_policy.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/rin_compositor_protocol.h": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/rin_container_network_portal.h": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
@@ -1054,6 +1197,7 @@
       "rin_cursor_load_ani",
       "rin_cursor_load_cur"
     ],
+    "defined_in_header": [],
     "status": "defined",
     "undefined_in_runtime": []
   },
@@ -1099,6 +1243,7 @@
       "rin_desktop_model_unregister_tray",
       "rin_desktop_model_update_tray"
     ],
+    "defined_in_header": [],
     "status": "defined",
     "undefined_in_runtime": []
   },
@@ -1106,6 +1251,7 @@
     "declared": [
       "rin_dhcpv4_parse_reply"
     ],
+    "defined_in_header": [],
     "status": "defined",
     "undefined_in_runtime": []
   },
@@ -1132,6 +1278,7 @@
       "rin_dhcpv6_client_v2_state_valid",
       "rin_dhcpv6_client_v2_stop"
     ],
+    "defined_in_header": [],
     "status": "defined",
     "undefined_in_runtime": []
   },
@@ -1143,6 +1290,7 @@
       "rin_dhcpv6_reconfigure_receive",
       "rin_dhcpv6_reconfigure_state_valid"
     ],
+    "defined_in_header": [],
     "status": "defined",
     "undefined_in_runtime": []
   },
@@ -1163,41 +1311,49 @@
       "rin_dhcpv6_transport_validate_reconfigure_datagram",
       "rin_dhcpv6_transport_validate_reconfigure_frame"
     ],
+    "defined_in_header": [],
     "status": "defined",
     "undefined_in_runtime": []
   },
   "include/rinruntime/rin_dns_client_policy.h": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/rin_gui_clip_stack.h": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/rin_gui_text_policy.h": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/rin_http_policy.h": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/rin_http_request_policy.h": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/rin_http_url.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/rin_icc_connector_profile_store_v1.h": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
@@ -1205,6 +1361,7 @@
     "declared": [
       "rin_icc_display_profile_admit"
     ],
+    "defined_in_header": [],
     "status": "defined",
     "undefined_in_runtime": []
   },
@@ -1212,6 +1369,7 @@
     "declared": [
       "rin_icc_display_transform_apply_v1"
     ],
+    "defined_in_header": [],
     "status": "defined",
     "undefined_in_runtime": []
   },
@@ -1219,6 +1377,7 @@
     "declared": [
       "rin_icc_lut_profile_admit"
     ],
+    "defined_in_header": [],
     "status": "defined",
     "undefined_in_runtime": []
   },
@@ -1226,6 +1385,7 @@
     "declared": [
       "rin_icc_lut_transform_apply_v1"
     ],
+    "defined_in_header": [],
     "status": "defined",
     "undefined_in_runtime": []
   },
@@ -1261,11 +1421,13 @@
       "rin_app_rinfs_cache_lease_end",
       "rin_app_rinfs_cache_lease_shared_transition"
     ],
+    "defined_in_header": [],
     "status": "defined",
     "undefined_in_runtime": []
   },
   "include/rinruntime/rin_ipv6_literal.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
@@ -1284,6 +1446,7 @@
       "rin_keyring_client_remove_handle",
       "rin_keyring_client_status"
     ],
+    "defined_in_header": [],
     "status": "defined",
     "undefined_in_runtime": []
   },
@@ -1294,31 +1457,37 @@
       "rin_midi_packet_v1_is_group_addressed",
       "rin_midi_packet_v1_is_valid"
     ],
+    "defined_in_header": [],
     "status": "defined",
     "undefined_in_runtime": []
   },
   "include/rinruntime/rin_nvme_health_snapshot_v1.h": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/rin_power_inhibit_kernel_abi.h": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/rin_private_power_syscall.h": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/rin_product_version.h": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/rin_resolved_network_generation.h": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
@@ -1332,6 +1501,7 @@
       "rin_resource_string",
       "rin_resource_validate"
     ],
+    "defined_in_header": [],
     "status": "defined",
     "undefined_in_runtime": []
   },
@@ -1374,21 +1544,25 @@
       "rin_serial_portal_wait_response_decode",
       "rin_serial_portal_wait_response_encode"
     ],
+    "defined_in_header": [],
     "status": "defined",
     "undefined_in_runtime": []
   },
   "include/rinruntime/rin_service_socket_path_policy.h": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/rin_signal_set_state.h": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/rin_socket_abi.h": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
@@ -1396,16 +1570,19 @@
     "declared": [
       "rin_theme_palette_build"
     ],
+    "defined_in_header": [],
     "status": "defined",
     "undefined_in_runtime": []
   },
   "include/rinruntime/rin_tls_evidence.h": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/rin_tray_protocol.h": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
@@ -1414,6 +1591,7 @@
       "rin_trust_store_bundle_apply_v1",
       "rin_trust_store_bundle_validate_v1"
     ],
+    "defined_in_header": [],
     "status": "defined",
     "undefined_in_runtime": []
   },
@@ -1424,16 +1602,19 @@
       "rin_trust_store_update_init",
       "rin_trust_store_update_snapshot"
     ],
+    "defined_in_header": [],
     "status": "defined",
     "undefined_in_runtime": []
   },
   "include/rinruntime/rin_trusted_time.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/rin_user_agent.h": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
@@ -1461,11 +1642,13 @@
       "rin_web_serial_wait",
       "rin_web_serial_write"
     ],
+    "defined_in_header": [],
     "status": "defined",
     "undefined_in_runtime": []
   },
   "include/rinruntime/rin_workerd_client_handle_quota_abi.h": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
@@ -1646,6 +1829,7 @@
       "rinfs_xattr_set_flags",
       "rinfs_xattr_set_flags_layerfs_directory_overlay"
     ],
+    "defined_in_header": [],
     "status": "undefined",
     "undefined_in_runtime": [
       "rinfs_block_free",
@@ -1658,16 +1842,19 @@
   },
   "include/rinruntime/rinfs/vfs_open_flags.h": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/rinos_http_transport_policy.h": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/rinruntime.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
@@ -1675,6 +1862,7 @@
     "declared": [
       "rinruntime_safe_save"
     ],
+    "defined_in_header": [],
     "status": "defined",
     "undefined_in_runtime": []
   },
@@ -1682,16 +1870,19 @@
     "declared": [
       "rinruntime_safe_save_posix"
     ],
+    "defined_in_header": [],
     "status": "defined",
     "undefined_in_runtime": []
   },
   "include/rinruntime/semantic_widget.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/service_configuration.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
@@ -1705,76 +1896,91 @@
       "rinruntime_session_recovery_resolve",
       "rinruntime_session_recovery_save_atomic"
     ],
+    "defined_in_header": [],
     "status": "defined",
     "undefined_in_runtime": []
   },
   "include/rinruntime/setting_provenance.h": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/settings_search.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/storage.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/storage_health_snapshot_v1.h": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/system.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/text_codec.h": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/text_editor.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/text_input.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/theme.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/theme_json.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/timezone.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/tls_client_certificate.h": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/tls_client_certificate_binding.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/tls_client_certificate_transport.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
@@ -1786,11 +1992,13 @@
       "rin_tpm2_policy_compute_authorized_with_reference",
       "rin_tpm2_sealed_object_valid"
     ],
+    "defined_in_header": [],
     "status": "defined",
     "undefined_in_runtime": []
   },
   "include/rinruntime/ui.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
@@ -1815,36 +2023,43 @@
       "rinruntime_unicode_normalize_utf32",
       "rinruntime_unicode_normalize_utf8"
     ],
+    "defined_in_header": [],
     "status": "defined",
     "undefined_in_runtime": []
   },
   "include/rinruntime/unicode.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/update_metadata.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/update_metadata_catalog.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/update_metadata_catalog_json.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/update_metadata_json.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/volume_service.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
@@ -1855,56 +2070,67 @@
       "rin_webcontent_bridge_launch_policy_v1",
       "rin_webcontent_bridge_load_finish_plan_v1"
     ],
+    "defined_in_header": [],
     "status": "defined",
     "undefined_in_runtime": []
   },
   "include/rinruntime/webcontent_client_policy.h": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/webcontent_location_permission.h": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/webcontent_network_failure_policy.h": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/webcontent_peer_identity_policy.h": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/webcontent_permission_producer.h": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/webcontent_service_abi.h": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/webcontent_service_policy.h": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/webcontent_tls_identity_owner_abi.h": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/widget.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/widgets.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
@@ -1916,6 +2142,7 @@
       "wincompat_image_decode_dib",
       "wincompat_image_decode_icon_dib"
     ],
+    "defined_in_header": [],
     "status": "undefined",
     "undefined_in_runtime": [
       "wincompat_image_bitmap_discard",
@@ -1986,26 +2213,31 @@
       "wnd_unregister_global_hotkey_v1",
       "wnd_update_cursor_surface"
     ],
+    "defined_in_header": [],
     "status": "defined",
     "undefined_in_runtime": []
   },
   "include/rinruntime/window.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/window_layout.hpp": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/workerd_request_policy.h": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   },
   "include/rinruntime/workerd_service_abi.h": {
     "declared": [],
+    "defined_in_header": [],
     "status": "no-out-of-line-functions",
     "undefined_in_runtime": []
   }

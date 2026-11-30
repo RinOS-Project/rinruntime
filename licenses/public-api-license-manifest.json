@@ -2838,13 +2838,6 @@
     },
     {
       "repository": "RinRuntime",
-      "sourcePath": "include/rinruntime/wincompat_image_bmp.h",
-      "installedPath": "include/rinruntime/wincompat_image_bmp.h",
-      "license": "MIT",
-      "licenseSource": "SPDX-License-Identifier"
-    },
-    {
-      "repository": "RinRuntime",
       "sourcePath": "include/rinruntime/window.h",
       "installedPath": "include/rinruntime/window.h",
       "license": "MIT",

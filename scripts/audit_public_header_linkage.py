@@ -25,7 +25,7 @@ DECL_RE = re.compile(
     r"[A-Za-z_][\w \t\*]*?\b(?P<name>[A-Za-z_]\w*)\s*\([^;{]*\)\s*(?:__attribute__\s*\(\([^)]*\)\)\s*)?;",
     re.MULTILINE,
 )
-DEF_RE_TEMPLATE = r"^[A-Za-z_][\w \t\*]*?\b{name}\s*\([^;]*\)\s*\{{"
+DEF_RE_TEMPLATE = r"\b{name}\s*\([^;{{}}]*\)\s*\{{"
 
 
 def strip_comments(text: str) -> str:
@@ -46,7 +46,7 @@ def declared_functions(header: pathlib.Path) -> set[str]:
 
 
 def defined_in_sources(name: str, sources: list[str]) -> bool:
-    pattern = re.compile(DEF_RE_TEMPLATE.format(name=re.escape(name)), re.MULTILINE)
+    pattern = re.compile(DEF_RE_TEMPLATE.format(name=re.escape(name)), re.DOTALL)
     return any(pattern.search(text) for text in sources)
 
 
@@ -65,16 +65,31 @@ def main() -> int:
     source_texts = [
         strip_comments(path.read_text(encoding="utf-8", errors="replace")) for path in source_files
     ]
+    header_texts = {
+        header: strip_comments(header.read_text(encoding="utf-8", errors="replace"))
+        for header in sorted(include_root.rglob("*.h")) + sorted(include_root.rglob("*.hpp"))
+    }
 
     report = {}
     for header in sorted(include_root.rglob("*.h")) + sorted(include_root.rglob("*.hpp")):
         rel = header.relative_to(root).as_posix()
         names = sorted(declared_functions(header))
-        missing = [name for name in names if not defined_in_sources(name, source_texts)]
+        in_header = [name for name in names if defined_in_sources(name, [header_texts[header]])]
+        others = [name for name in names if name not in in_header]
+        missing = [name for name in others if not defined_in_sources(name, source_texts)]
+        if missing:
+            status = "undefined"
+        elif in_header:
+            status = "defined-in-header-guard"
+        elif names:
+            status = "defined"
+        else:
+            status = "no-out-of-line-functions"
         report[rel] = {
             "declared": names,
+            "defined_in_header": in_header,
             "undefined_in_runtime": missing,
-            "status": "undefined" if missing else ("defined" if names else "no-out-of-line-functions"),
+            "status": status,
         }
 
     payload = json.dumps(report, indent=2, ensure_ascii=False, sort_keys=True) + "\n"

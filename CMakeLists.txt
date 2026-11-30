@@ -239,7 +239,8 @@ install(TARGETS RinRuntime EXPORT RinRuntimeTargets
 set(RINRUNTIME_HEADER_INSTALL_EXCLUDES
         PATTERN "crypt" EXCLUDE
         PATTERN "pe_loader.h" EXCLUDE
-        PATTERN "rin_cursor.h" EXCLUDE)
+        PATTERN "rin_cursor.h" EXCLUDE
+        PATTERN "wincompat_image_bmp.h" EXCLUDE)
 if(WIN32)
     # These headers expose POSIX-only implementations omitted from the Windows
     # library target. Do not publish declarations that installed consumers
