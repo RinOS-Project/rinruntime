@@ -341,6 +341,9 @@ if get_option('buildtype') != 'plain'
   test('rinruntime-event-loop-duplicate-handle', executable('rinruntime-event-loop-duplicate-handle-test',
         'tests/event_loop_duplicate_handle_test.cpp', dependencies: runtime_dep,
         override_options: test_override_options, cpp_args: ['-std=c++17']))
+  test('rinruntime-event-loop-composition-lifetime', executable('rinruntime-event-loop-composition-lifetime-test',
+        'tests/event_loop_composition_lifetime_test.cpp', dependencies: runtime_dep,
+        override_options: test_override_options, cpp_args: ['-std=c++17']))
   test('rinruntime-tree-bounds', executable('rinruntime-tree-bounds-test',
         'tests/tree_bounds_test.cpp', dependencies: runtime_dep,
         override_options: test_override_options, cpp_args: ['-std=c++17']))
