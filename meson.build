@@ -335,6 +335,9 @@ if get_option('buildtype') != 'plain'
   test('rinruntime-model', executable('rinruntime-model-test',
         'tests/runtime_model_test.cpp', dependencies: runtime_dep,
         override_options: test_override_options))
+  test('rinruntime-event-loop-fairness', executable('rinruntime-event-loop-fairness-test',
+        'tests/event_loop_fairness_test.cpp', dependencies: runtime_dep,
+        override_options: test_override_options, cpp_args: ['-std=c++17']))
   test('rinruntime-tree-bounds', executable('rinruntime-tree-bounds-test',
         'tests/tree_bounds_test.cpp', dependencies: runtime_dep,
         override_options: test_override_options, cpp_args: ['-std=c++17']))
