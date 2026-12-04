@@ -110,6 +110,7 @@ set(RINRUNTIME_SOURCES
     src/performance_trace.c
     src/rin_capture_policy.c
     src/screen_capture.c
+    src/screen_capture_compositor_transport.c
     src/rin_desktop_model.c
     src/rin_theme_palette.c
     src/rin_dhcpv6_client.c
@@ -376,6 +377,14 @@ if(RINRUNTIME_BUILD_TESTS)
     target_link_libraries(rinruntime-screen-capture-test
                           PRIVATE RinRuntime::RinRuntime)
     add_test(NAME rinruntime-screen-capture COMMAND rinruntime-screen-capture-test)
+    add_executable(rinruntime-screen-capture-transport-test
+                   tests/screen_capture_compositor_transport_test.c)
+    target_link_libraries(rinruntime-screen-capture-transport-test
+                          PRIVATE RinRuntime::RinRuntime)
+    add_test(NAME rinruntime-screen-capture-transport
+             COMMAND rinruntime-screen-capture-transport-test)
+    set_tests_properties(rinruntime-screen-capture-transport
+                         PROPERTIES SKIP_RETURN_CODE 77)
     add_executable(rinruntime-frame-copy-test
                    tests/frame_copy_contract_test.c)
     target_link_libraries(rinruntime-frame-copy-test

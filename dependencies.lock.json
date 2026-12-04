@@ -57,7 +57,7 @@
     },
     "rinos-sdk": {
       "url": "https://github.com/RinOS-Project/RinOS-SDK",
-      "revision": "4a7a740eee22ea0cebeddb68770d7c46bf41d844",
+      "revision": "a178419a8e38ebf99bd9cbaa8b7bd969291d8358",
       "checkout": "../../RinOS-SDK",
       "corePath": "public-base/RinOS-SDK",
       "requiredPaths": ["include/rin/abi.h", "include/rin/crash_service.h"],
