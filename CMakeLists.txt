@@ -109,6 +109,7 @@ set(RINRUNTIME_SOURCES
     src/rin_resource.c
     src/performance_trace.c
     src/rin_capture_policy.c
+    src/screen_capture.c
     src/rin_desktop_model.c
     src/rin_theme_palette.c
     src/rin_dhcpv6_client.c
@@ -370,6 +371,11 @@ endif()
 
 if(RINRUNTIME_BUILD_TESTS)
     enable_testing()
+    add_executable(rinruntime-screen-capture-test
+                   tests/screen_capture_test.c)
+    target_link_libraries(rinruntime-screen-capture-test
+                          PRIVATE RinRuntime::RinRuntime)
+    add_test(NAME rinruntime-screen-capture COMMAND rinruntime-screen-capture-test)
     add_executable(rinruntime-frame-copy-test
                    tests/frame_copy_contract_test.c)
     target_link_libraries(rinruntime-frame-copy-test
